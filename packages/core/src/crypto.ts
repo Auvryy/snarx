@@ -50,6 +50,36 @@ export async function generateSigningKeyPair(): Promise<CryptoKeyPair> {
   return crypto.subtle.generateKey({ name: "Ed25519" }, true, ["sign", "verify"]);
 }
 
+export interface SerializedSigningKeyPairJwk {
+  publicKeyJwk: JsonWebKey;
+  privateKeyJwk: JsonWebKey;
+}
+
+export async function exportPublicKeyBase64(publicKey: CryptoKey): Promise<string> {
+  const pubRaw = await crypto.subtle.exportKey("raw", publicKey);
+  return bytesToBase64(new Uint8Array(pubRaw));
+}
+
+export async function exportSigningKeyPairJwk(
+  keyPair: CryptoKeyPair,
+): Promise<SerializedSigningKeyPairJwk> {
+  const [publicKeyJwk, privateKeyJwk] = await Promise.all([
+    crypto.subtle.exportKey("jwk", keyPair.publicKey),
+    crypto.subtle.exportKey("jwk", keyPair.privateKey),
+  ]);
+  return { publicKeyJwk, privateKeyJwk };
+}
+
+export async function importSigningKeyPairJwk(
+  serialized: SerializedSigningKeyPairJwk,
+): Promise<CryptoKeyPair> {
+  const [publicKey, privateKey] = await Promise.all([
+    crypto.subtle.importKey("jwk", serialized.publicKeyJwk, { name: "Ed25519" }, true, ["verify"]),
+    crypto.subtle.importKey("jwk", serialized.privateKeyJwk, { name: "Ed25519" }, true, ["sign"]),
+  ]);
+  return { publicKey, privateKey };
+}
+
 export interface SealOptions {
   bundleId?: string;
   createdAt?: string;
@@ -149,6 +179,22 @@ export async function sealBundle(
 
 export type ParseBundleResult = { ok: true; bundle: SnarxBundle } | { ok: false; error: string };
 
+const SHA256_HEX_RE = /^[0-9a-f]{64}$/;
+const VALID_AGENT_SOURCES = new Set<string>([
+  "claude-code",
+  "codex",
+  "agy",
+  "gemini-cli",
+  "mcp-proxy",
+]);
+const VALID_EVENT_KINDS = new Set<string>([
+  "tool_list",
+  "tool_call",
+  "tool_result",
+  "hook_decision",
+  "message",
+]);
+
 /**
  * Safely parses and validates untrusted JSON text (e.g., from browser drag-and-drop or CLI)
  * into a SnarxBundle without throwing uncaught exceptions.
@@ -181,8 +227,37 @@ export function parseBundle(jsonText: string): ParseBundleResult {
   if (typeof obj.createdAt !== "string") {
     return { ok: false, error: "Missing or invalid createdAt" };
   }
-  if (typeof obj.rootHash !== "string" || obj.rootHash.length !== 64) {
-    return { ok: false, error: "Missing or invalid 64-char SHA-256 rootHash" };
+  if (typeof obj.redacted !== "boolean") {
+    return { ok: false, error: "Missing or invalid redacted flag" };
+  }
+  if (
+    typeof obj.redactedCount !== "number" ||
+    !Number.isInteger(obj.redactedCount) ||
+    obj.redactedCount < 0
+  ) {
+    return { ok: false, error: "Missing or invalid redactedCount" };
+  }
+  if (typeof obj.rootHash !== "string" || !SHA256_HEX_RE.test(obj.rootHash)) {
+    return { ok: false, error: "Missing or invalid 64-char hex SHA-256 rootHash" };
+  }
+  if (obj.signature !== undefined) {
+    if (
+      obj.signature === null ||
+      typeof obj.signature !== "object" ||
+      Array.isArray(obj.signature)
+    ) {
+      return { ok: false, error: "Invalid signature object" };
+    }
+    const sig = obj.signature as Record<string, unknown>;
+    if (
+      sig.algorithm !== "Ed25519" ||
+      typeof sig.publicKeyBase64 !== "string" ||
+      sig.publicKeyBase64.length === 0 ||
+      typeof sig.valueBase64 !== "string" ||
+      sig.valueBase64.length === 0
+    ) {
+      return { ok: false, error: "Malformed Ed25519 signature fields" };
+    }
   }
   if (!Array.isArray(obj.events)) {
     return { ok: false, error: "Bundle events must be an array" };
@@ -196,9 +271,12 @@ export function parseBundle(jsonText: string): ParseBundleResult {
     const rec = ev as Record<string, unknown>;
     if (
       typeof rec.seq !== "number" ||
+      !Number.isInteger(rec.seq) ||
       typeof rec.timestamp !== "string" ||
       typeof rec.source !== "string" ||
+      !VALID_AGENT_SOURCES.has(rec.source) ||
       typeof rec.kind !== "string" ||
+      !VALID_EVENT_KINDS.has(rec.kind) ||
       typeof rec.prevHash !== "string" ||
       typeof rec.hash !== "string" ||
       rec.payload === null ||
@@ -212,6 +290,10 @@ export function parseBundle(jsonText: string): ParseBundleResult {
   return { ok: true, bundle: parsed as SnarxBundle };
 }
 
+export interface VerifyBundleOptions {
+  expectedPublicKeyBase64?: string;
+}
+
 export interface VerifyBundleResult {
   valid: boolean;
   chainValid: boolean;
@@ -219,7 +301,10 @@ export interface VerifyBundleResult {
   errors: string[];
 }
 
-export async function verifyBundle(bundle: SnarxBundle): Promise<VerifyBundleResult> {
+export async function verifyBundle(
+  bundle: SnarxBundle,
+  options?: VerifyBundleOptions,
+): Promise<VerifyBundleResult> {
   const errors: string[] = [];
   let prevHash = GENESIS_HASH;
   let chainValid = true;
@@ -254,29 +339,40 @@ export async function verifyBundle(bundle: SnarxBundle): Promise<VerifyBundleRes
 
   let signatureValid: boolean | null = null;
   if (bundle.signature) {
-    try {
-      const pubBytes = base64ToBytes(bundle.signature.publicKeyBase64);
-      const sigBytes = base64ToBytes(bundle.signature.valueBase64);
-      const pubKey = await crypto.subtle.importKey(
-        "raw",
-        pubBytes as BufferSource,
-        { name: "Ed25519" },
-        false,
-        ["verify"],
-      );
-      signatureValid = await crypto.subtle.verify(
-        { name: "Ed25519" },
-        pubKey,
-        sigBytes as BufferSource,
-        encoder.encode(bundle.rootHash),
-      );
-      if (!signatureValid) {
-        errors.push("Ed25519 signature verification failed");
-      }
-    } catch (err) {
+    if (
+      options?.expectedPublicKeyBase64 &&
+      bundle.signature.publicKeyBase64 !== options.expectedPublicKeyBase64
+    ) {
       signatureValid = false;
-      errors.push(`Ed25519 signature error: ${err instanceof Error ? err.message : String(err)}`);
+      errors.push("Bundle signature public key does not match expected trusted key");
+    } else {
+      try {
+        const pubBytes = base64ToBytes(bundle.signature.publicKeyBase64);
+        const sigBytes = base64ToBytes(bundle.signature.valueBase64);
+        const pubKey = await crypto.subtle.importKey(
+          "raw",
+          pubBytes as BufferSource,
+          { name: "Ed25519" },
+          false,
+          ["verify"],
+        );
+        signatureValid = await crypto.subtle.verify(
+          { name: "Ed25519" },
+          pubKey,
+          sigBytes as BufferSource,
+          encoder.encode(bundle.rootHash),
+        );
+        if (!signatureValid) {
+          errors.push("Ed25519 signature verification failed");
+        }
+      } catch (err) {
+        signatureValid = false;
+        errors.push(`Ed25519 signature error: ${err instanceof Error ? err.message : String(err)}`);
+      }
     }
+  } else if (options?.expectedPublicKeyBase64) {
+    signatureValid = false;
+    errors.push("Bundle is unsigned, but an expected trusted public key was provided");
   }
 
   const valid = chainValid && (signatureValid === null || signatureValid);

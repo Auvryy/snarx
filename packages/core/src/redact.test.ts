@@ -48,4 +48,26 @@ describe("redactSecrets & redactUnknown", () => {
     expect(result.matches).toEqual([]);
     expect(result.matchCount).toBe(0);
   });
+
+  it("redacts Stripe, Slack, npm, HuggingFace, and JWT tokens", () => {
+    const fakeStripe = ["sk", "live", "1234567890abcdef"].join("_");
+    const fakeSlack = ["xoxb", "1234567890", "abcdefghij"].join("-");
+    const fakeNpm = ["npm", "1234567890abcdefghij1234"].join("_");
+    const fakeHf = ["hf", "1234567890abcdefghij1234"].join("_");
+    const fakeJwt = [
+      "eyJhbGciOiJIUzI1NiJ9",
+      "eyJzdWIiOiJkZW1vIn0",
+      "dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk",
+    ].join(".");
+
+    const sample = [fakeStripe, fakeSlack, fakeNpm, fakeHf, fakeJwt].join(" ");
+    const result = redactSecrets(sample);
+
+    expect(result.redacted).toContain("[REDACTED:STRIPE_KEY]");
+    expect(result.redacted).toContain("[REDACTED:SLACK_TOKEN]");
+    expect(result.redacted).toContain("[REDACTED:NPM_TOKEN]");
+    expect(result.redacted).toContain("[REDACTED:HUGGINGFACE_TOKEN]");
+    expect(result.redacted).toContain("[REDACTED:JWT_TOKEN]");
+    expect(result.matchCount).toBe(5);
+  });
 });
