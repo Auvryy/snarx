@@ -1,5 +1,5 @@
 import { spawn } from "node:child_process";
-import { writeFile } from "node:fs/promises";
+import { appendFile, unlink, writeFile } from "node:fs/promises";
 import { createInterface } from "node:readline";
 import {
   DEFAULT_POLICY,
@@ -8,6 +8,7 @@ import {
   type SnarxEventInput,
   type SnarxPolicy,
   generateSigningKeyPair,
+  redactUnknown,
   sealBundle,
   stripInvisibleUnicodeUnknown,
 } from "@snarx/core";
@@ -57,7 +58,20 @@ export async function runProxy(options: ProxyOptions): Promise<number> {
   const evaluator = new PolicyEvaluator(policy);
   const events: SnarxEventInput[] = [];
   const pending = new Map<string, PendingRequest>();
+  const journalPath = `${options.outPath}.journal.ndjson`;
+  let journalQueue = Promise.resolve();
   let flushed = false;
+
+  const pushEvent = (event: SnarxEventInput) => {
+    events.push(event);
+    const redactedPayload = redactUnknown(event.payload).value as Record<string, unknown>;
+    const journalEntry = `${JSON.stringify({ ...event, payload: redactedPayload })}\n`;
+    journalQueue = journalQueue
+      .then(() => appendFile(journalPath, journalEntry, "utf8"))
+      .catch(() => {
+        // Best-effort crash-safe journaling must not crash the live proxy pipe.
+      });
+  };
 
   const recordHookDecision = (
     decision: PolicyDecision,
@@ -81,7 +95,7 @@ export async function runProxy(options: ProxyOptions): Promise<number> {
     if (toolName !== undefined) {
       hookEvent.toolName = toolName;
     }
-    events.push(hookEvent);
+    pushEvent(hookEvent);
   };
 
   const handleClientLine = async (line: string) => {
@@ -145,7 +159,7 @@ export async function runProxy(options: ProxyOptions): Promise<number> {
     let forwardLine = line;
 
     if (event) {
-      events.push(event);
+      pushEvent(event);
       const decision = await evaluator.evaluateEvent(event);
 
       if (decision.action === "block") {
@@ -224,7 +238,7 @@ export async function runProxy(options: ProxyOptions): Promise<number> {
           kind: "message",
           payload: { method: msg.method, ...params },
         };
-        events.push(notifEvent);
+        pushEvent(notifEvent);
         const decision = await evaluator.evaluateEvent(notifEvent);
         if (decision.action === "block") {
           process.stderr.write(
@@ -305,7 +319,7 @@ export async function runProxy(options: ProxyOptions): Promise<number> {
       return;
     }
 
-    events.push(event);
+    pushEvent(event);
     const decision = await evaluator.evaluateEvent(event);
 
     if (decision.action === "block") {
@@ -369,12 +383,13 @@ export async function runProxy(options: ProxyOptions): Promise<number> {
   const flushBundle = async () => {
     if (flushed) return;
     flushed = true;
-    await Promise.allSettled([clientQueue, serverQueue]);
+    await Promise.allSettled([clientQueue, serverQueue, journalQueue]);
     const keyPair = options.sign
       ? (options.keyPair ?? (await generateSigningKeyPair()))
       : undefined;
     const bundle = await sealBundle(events, keyPair ? { keyPair } : {});
     await writeFile(options.outPath, `${JSON.stringify(bundle, null, 2)}\n`, "utf8");
+    await unlink(journalPath).catch(() => {});
     process.stderr.write(
       `[snarx] Sealed ${bundle.events.length} event(s) (redacted=${bundle.redactedCount}, signed=${Boolean(bundle.signature)}) -> ${options.outPath}\n`,
     );

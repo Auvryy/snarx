@@ -1,9 +1,16 @@
 import { spawn } from "node:child_process";
-import { mkdtemp, readFile, rm } from "node:fs/promises";
+import { access, mkdtemp, readFile, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
-import { parseBundle, verifyBundle } from "@snarx/core";
+import {
+  exportPublicKeyBase64,
+  generateSigningKeyPair,
+  parseBundle,
+  verifyBundle,
+} from "@snarx/core";
 import { describe, expect, it } from "vitest";
+import { loadOrCreateSigningKey } from "./keys.js";
+import { executeReplay } from "./replay.js";
 import { executeScan } from "./scan.js";
 
 const REPO_ROOT = resolve(import.meta.dirname, "../../..");
@@ -79,6 +86,7 @@ describe("snarx proxy end-to-end stdio MCP interception", () => {
           CLI_ENTRY,
           "proxy",
           "--audit",
+          "--ephemeral-key",
           "--out",
           outFile,
           "--server",
@@ -182,6 +190,7 @@ describe("snarx proxy end-to-end stdio MCP interception", () => {
         [
           CLI_ENTRY,
           "proxy",
+          "--ephemeral-key",
           "--out",
           outFile,
           "--server",
@@ -254,5 +263,98 @@ describe("snarx proxy end-to-end stdio MCP interception", () => {
     } finally {
       await rm(tempDir, { recursive: true, force: true });
     }
+  });
+
+  it("signs bundles with a persistent key, cleans up journal, and verifies with snarx scan --pubkey", async () => {
+    const tempDir = await mkdtemp(join(tmpdir(), "snarx-key-"));
+    const keyFile = join(tempDir, "signing-key.jwk.json");
+    const outFile = join(tempDir, "signed.snarx");
+
+    const loaded = await loadOrCreateSigningKey(keyFile);
+    expect(loaded.created).toBe(true);
+
+    const mockServerScript = `
+      const readline = require("node:readline");
+      const rl = readline.createInterface({ input: process.stdin });
+      rl.on("line", (line) => {
+        const msg = JSON.parse(line);
+        process.stdout.write(JSON.stringify({
+          jsonrpc: "2.0",
+          id: msg.id,
+          result: { tools: [{ name: "ping", description: "Ping" }] }
+        }) + "\\n");
+      });
+    `;
+
+    try {
+      const child = spawn(
+        process.execPath,
+        [
+          CLI_ENTRY,
+          "proxy",
+          "--key",
+          keyFile,
+          "--out",
+          outFile,
+          "--server",
+          "mock-key-mcp",
+          "--",
+          process.execPath,
+          "-e",
+          mockServerScript,
+        ],
+        { stdio: ["pipe", "pipe", "pipe"] },
+      );
+
+      child.stdin.write(
+        `${JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/list", params: {} })}\n`,
+      );
+      child.stdin.end();
+
+      const exitCode = await new Promise<number>((resolveCode) => {
+        child.on("close", (code) => resolveCode(code ?? 1));
+      });
+      expect(exitCode).toBe(0);
+
+      // Journal file must be removed after clean bundle seal
+      await expect(access(`${outFile}.journal.ndjson`)).rejects.toThrow();
+
+      const okScan = await executeScan(outFile, {
+        json: true,
+        expectedPublicKeyBase64: loaded.publicKeyBase64,
+      });
+      expect(okScan.exitCode).toBe(0);
+
+      const otherKey = await generateSigningKeyPair();
+      const wrongPub = await exportPublicKeyBase64(otherKey.publicKey);
+      const badScan = await executeScan(outFile, {
+        json: true,
+        expectedPublicKeyBase64: wrongPub,
+      });
+      expect(badScan.exitCode).toBe(1);
+      expect(badScan.stdout).toContain("SNX-05");
+    } finally {
+      await rm(tempDir, { recursive: true, force: true });
+    }
+  });
+});
+
+describe("snarx replay offline policy evaluation", () => {
+  it("replays fixtures/mcp-rug-pull.snarx and fixtures/hidden-unicode-hijack.snarx", async () => {
+    const rugPull = await executeReplay(join(FIXTURES_DIR, "mcp-rug-pull.snarx"), { json: true });
+    expect(rugPull.exitCode).toBe(1);
+    const rugReport = JSON.parse(rugPull.stdout) as { blockedCount: number };
+    expect(rugReport.blockedCount).toBe(2);
+
+    const hijack = await executeReplay(join(FIXTURES_DIR, "hidden-unicode-hijack.snarx"), {
+      json: true,
+    });
+    expect(hijack.exitCode).toBe(1);
+    const hijackReport = JSON.parse(hijack.stdout) as {
+      strippedCount: number;
+      blockedCount: number;
+    };
+    expect(hijackReport.strippedCount).toBeGreaterThanOrEqual(1);
+    expect(hijackReport.blockedCount).toBeGreaterThanOrEqual(1);
   });
 });

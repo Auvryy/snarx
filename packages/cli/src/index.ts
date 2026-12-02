@@ -1,19 +1,34 @@
 #!/usr/bin/env node
+import { readFile } from "node:fs/promises";
 import { basename } from "node:path";
-import { DEFAULT_POLICY, SNARX_SCHEMA_VERSION, redactSecrets } from "@snarx/core";
+import {
+  DEFAULT_POLICY,
+  SNARX_SCHEMA_VERSION,
+  type SnarxPolicy,
+  parsePolicy,
+  redactSecrets,
+} from "@snarx/core";
+import { defaultSigningKeyPath, loadOrCreateSigningKey } from "./keys.js";
 import { runProxy } from "./proxy.js";
+import { executeReplay } from "./replay.js";
 import { executeScan } from "./scan.js";
 
 function printHelp(): void {
   console.log(`snarx v${SNARX_SCHEMA_VERSION} — Local-first AI agent security sandbox & debugger
 
 Usage:
-  snarx scan <file.snarx> [--json]
+  snarx scan <file.snarx> [--pubkey <base64>] [--json]
       Verify bundle integrity and run deterministic security detectors.
 
-  snarx proxy [--out <file.snarx>] [--server <name>] [--audit] [--no-sign] -- <mcp-cmd> [args...]
+  snarx replay <file.snarx> [--policy <policy.json>] [--json]
+      Replay a declarative policy against an existing .snarx trace offline.
+
+  snarx proxy [--out <file.snarx>] [--server <name>] [--policy <policy.json>] [--audit] [--key <path>] [--ephemeral-key] [--no-sign] -- <mcp-cmd> [args...]
       Transparently wrap a stdio MCP server, enforce security policies live,
       redact secrets, and write a signed .snarx trace bundle on exit.
+
+  snarx keygen [--out <path>]
+      Create or display the persistent local Ed25519 signing key.
 
   snarx redact-check <text>
       Verify secret redaction locally.
@@ -43,15 +58,81 @@ async function main(): Promise<void> {
     process.exit(0);
   }
 
+  if (command === "keygen") {
+    const rest = args.slice(1);
+    let keyPath = defaultSigningKeyPath();
+    for (let i = 0; i < rest.length; i++) {
+      if (rest[i] === "--out" && rest[i + 1]) {
+        keyPath = rest[i + 1] ?? keyPath;
+        i += 1;
+      }
+    }
+    const loaded = await loadOrCreateSigningKey(keyPath);
+    console.log(
+      JSON.stringify(
+        {
+          keyPath: loaded.keyPath,
+          publicKeyBase64: loaded.publicKeyBase64,
+          created: loaded.created,
+        },
+        null,
+        2,
+      ),
+    );
+    process.exit(0);
+  }
+
   if (command === "scan") {
     const rest = args.slice(1);
     const json = rest.includes("--json");
-    const filePath = rest.find((arg) => !arg.startsWith("-"));
+    let pubkey: string | undefined;
+    let filePath: string | undefined;
+
+    for (let i = 0; i < rest.length; i++) {
+      const arg = rest[i];
+      if (!arg) continue;
+      if (arg === "--pubkey" && rest[i + 1]) {
+        pubkey = rest[i + 1];
+        i += 1;
+      } else if (!arg.startsWith("-") && !filePath) {
+        filePath = arg;
+      }
+    }
+
     if (!filePath) {
       console.error("snarx scan: missing <file.snarx> argument");
       process.exit(2);
     }
-    const result = await executeScan(filePath, { json });
+    const scanOptions = pubkey !== undefined ? { json, expectedPublicKeyBase64: pubkey } : { json };
+    const result = await executeScan(filePath, scanOptions);
+    if (result.stdout) process.stdout.write(result.stdout);
+    if (result.stderr) process.stderr.write(result.stderr);
+    process.exit(result.exitCode);
+  }
+
+  if (command === "replay") {
+    const rest = args.slice(1);
+    const json = rest.includes("--json");
+    let policyPath: string | undefined;
+    let filePath: string | undefined;
+
+    for (let i = 0; i < rest.length; i++) {
+      const arg = rest[i];
+      if (!arg) continue;
+      if (arg === "--policy" && rest[i + 1]) {
+        policyPath = rest[i + 1];
+        i += 1;
+      } else if (!arg.startsWith("-") && !filePath) {
+        filePath = arg;
+      }
+    }
+
+    if (!filePath) {
+      console.error("snarx replay: missing <file.snarx> argument");
+      process.exit(2);
+    }
+    const replayOptions = policyPath !== undefined ? { json, policyPath } : { json };
+    const result = await executeReplay(filePath, replayOptions);
     if (result.stdout) process.stdout.write(result.stdout);
     if (result.stderr) process.stderr.write(result.stderr);
     process.exit(result.exitCode);
@@ -77,6 +158,9 @@ async function main(): Promise<void> {
     let serverName = basename(targetCmd);
     let sign = true;
     let audit = false;
+    let policyPath: string | undefined;
+    let keyPath: string | undefined;
+    let ephemeralKey = false;
 
     for (let i = 0; i < flagArgs.length; i++) {
       const flag = flagArgs[i];
@@ -86,6 +170,14 @@ async function main(): Promise<void> {
       } else if (flag === "--server" && flagArgs[i + 1]) {
         serverName = flagArgs[i + 1] ?? serverName;
         i += 1;
+      } else if (flag === "--policy" && flagArgs[i + 1]) {
+        policyPath = flagArgs[i + 1];
+        i += 1;
+      } else if (flag === "--key" && flagArgs[i + 1]) {
+        keyPath = flagArgs[i + 1];
+        i += 1;
+      } else if (flag === "--ephemeral-key") {
+        ephemeralKey = true;
       } else if (flag === "--no-sign") {
         sign = false;
       } else if (flag === "--audit") {
@@ -93,14 +185,39 @@ async function main(): Promise<void> {
       }
     }
 
-    const exitCode = await runProxy({
+    let policy: SnarxPolicy = DEFAULT_POLICY;
+    if (policyPath) {
+      const rawPolicy = await readFile(policyPath, "utf8");
+      const parsedPolicy = parsePolicy(rawPolicy);
+      if (!parsedPolicy.ok) {
+        console.error(`snarx proxy: invalid policy "${policyPath}" — ${parsedPolicy.error}`);
+        process.exit(2);
+      }
+      policy = parsedPolicy.policy;
+    }
+    if (audit) {
+      policy = { ...policy, mode: "audit" };
+    }
+
+    let keyPair: Awaited<ReturnType<typeof loadOrCreateSigningKey>>["keyPair"] | undefined;
+    if (sign && !ephemeralKey) {
+      const loaded = await loadOrCreateSigningKey(keyPath ?? defaultSigningKeyPath());
+      keyPair = loaded.keyPair;
+    }
+
+    const proxyOptions: Parameters<typeof runProxy>[0] = {
       command: targetCmd,
       args: cmdParts.slice(1),
       outPath,
       serverName,
       sign,
-      policy: audit ? { ...DEFAULT_POLICY, mode: "audit" } : DEFAULT_POLICY,
-    });
+      policy,
+    };
+    if (keyPair !== undefined) {
+      proxyOptions.keyPair = keyPair;
+    }
+
+    const exitCode = await runProxy(proxyOptions);
     process.exit(exitCode);
   }
 
