@@ -11,6 +11,7 @@ import {
 import { defaultSigningKeyPath, loadOrCreateSigningKey } from "./keys.js";
 import { runProxy } from "./proxy.js";
 import { executeReplay } from "./replay.js";
+import type { SandboxConfig, SandboxProfile } from "./sandbox.js";
 import { executeScan } from "./scan.js";
 
 function printHelp(): void {
@@ -23,9 +24,10 @@ Usage:
   snarx replay <file.snarx> [--policy <policy.json>] [--json]
       Replay a declarative policy against an existing .snarx trace offline.
 
-  snarx proxy [--out <file.snarx>] [--server <name>] [--policy <policy.json>] [--audit] [--key <path>] [--ephemeral-key] [--no-sign] -- <mcp-cmd> [args...]
+  snarx proxy [--out <file.snarx>] [--server <name>] [--policy <policy.json>] [--audit] [--sandbox] [--sandbox-profile <strict|workspace|readonly>] [--workspace <dir>] [--allow-net] [--key <path>] [--ephemeral-key] [--no-sign] -- <mcp-cmd> [args...]
       Transparently wrap a stdio MCP server, enforce security policies live,
-      redact secrets, and write a signed .snarx trace bundle on exit.
+      optionally contain it in a fail-closed Linux sandbox, redact secrets,
+      and write a signed .snarx trace bundle on exit.
 
   snarx keygen [--out <path>]
       Create or display the persistent local Ed25519 signing key.
@@ -161,6 +163,10 @@ async function main(): Promise<void> {
     let policyPath: string | undefined;
     let keyPath: string | undefined;
     let ephemeralKey = false;
+    let useSandbox = false;
+    let sandboxProfile: SandboxProfile = "workspace";
+    let sandboxWorkspace = process.cwd();
+    let allowNet = false;
 
     for (let i = 0; i < flagArgs.length; i++) {
       const flag = flagArgs[i];
@@ -182,6 +188,24 @@ async function main(): Promise<void> {
         sign = false;
       } else if (flag === "--audit") {
         audit = true;
+      } else if (flag === "--sandbox") {
+        useSandbox = true;
+      } else if (flag === "--sandbox-profile" && flagArgs[i + 1]) {
+        const rawProfile = flagArgs[i + 1];
+        if (rawProfile !== "strict" && rawProfile !== "workspace" && rawProfile !== "readonly") {
+          console.error(
+            `snarx proxy: invalid --sandbox-profile "${String(rawProfile)}" (expected strict, workspace, or readonly)`,
+          );
+          process.exit(2);
+        }
+        sandboxProfile = rawProfile;
+        useSandbox = true;
+        i += 1;
+      } else if (flag === "--workspace" && flagArgs[i + 1]) {
+        sandboxWorkspace = flagArgs[i + 1] ?? sandboxWorkspace;
+        i += 1;
+      } else if (flag === "--allow-net") {
+        allowNet = true;
       }
     }
 
@@ -215,6 +239,14 @@ async function main(): Promise<void> {
     };
     if (keyPair !== undefined) {
       proxyOptions.keyPair = keyPair;
+    }
+    if (useSandbox) {
+      const sandbox: SandboxConfig = {
+        profile: sandboxProfile,
+        workspace: sandboxWorkspace,
+        allowNet,
+      };
+      proxyOptions.sandbox = sandbox;
     }
 
     const exitCode = await runProxy(proxyOptions);

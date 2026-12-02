@@ -12,6 +12,7 @@ import {
   sealBundle,
   stripInvisibleUnicodeUnknown,
 } from "@snarx/core";
+import { type SandboxConfig, buildSandboxArgs, resolveSandboxBinary } from "./sandbox.js";
 
 export interface ProxyOptions {
   command: string;
@@ -21,6 +22,7 @@ export interface ProxyOptions {
   sign: boolean;
   policy?: SnarxPolicy;
   keyPair?: Awaited<ReturnType<typeof generateSigningKeyPair>>;
+  sandbox?: SandboxConfig;
 }
 
 interface PendingRequest {
@@ -50,7 +52,23 @@ function writeJsonRpcError(id: unknown, ruleId: string, reason: string): void {
  * and sealing of a redacted, hash-chained .snarx bundle on exit.
  */
 export async function runProxy(options: ProxyOptions): Promise<number> {
-  const child = spawn(options.command, options.args, {
+  let spawnCmd = options.command;
+  let spawnArgs = options.args;
+
+  if (options.sandbox) {
+    const sandboxBin = await resolveSandboxBinary(options.sandbox.binaryPath);
+    if (!sandboxBin) {
+      process.stderr.write(
+        "snarx proxy: FAIL-CLOSED — --sandbox requested, but `snarx-sandbox` binary was not found.\n" +
+          "Build it with `pnpm build:sandbox` (or set SNARX_SANDBOX_BIN).\n",
+      );
+      return 2;
+    }
+    spawnCmd = sandboxBin;
+    spawnArgs = buildSandboxArgs(options.sandbox, options.command, options.args);
+  }
+
+  const child = spawn(spawnCmd, spawnArgs, {
     stdio: ["pipe", "pipe", "inherit"],
   });
 
