@@ -1,9 +1,12 @@
 import { readFile } from "node:fs/promises";
-import { parseBundle, scanBundle, summarizeBundle } from "@snarx/core";
+import { type SecurityFinding, parseBundle, scanBundle, summarizeBundle } from "@snarx/core";
+import { findTrustedKeyByPublicKey } from "./trust.js";
 
 export interface ScanCommandOptions {
   json?: boolean;
   expectedPublicKeyBase64?: string;
+  requireTrusted?: boolean;
+  trustStorePath?: string;
 }
 
 export interface ScanCommandOutput {
@@ -36,11 +39,35 @@ export async function executeScan(
     };
   }
 
-  const scanOpts =
-    options.expectedPublicKeyBase64 !== undefined
-      ? { expectedPublicKeyBase64: options.expectedPublicKeyBase64 }
-      : undefined;
-  const findings = await scanBundle(parsed.bundle, scanOpts);
+  let expectedKey = options.expectedPublicKeyBase64;
+  let untrustedReason: string | undefined;
+
+  if (options.requireTrusted && expectedKey === undefined) {
+    const sigPub = parsed.bundle.signature?.publicKeyBase64;
+    if (!sigPub) {
+      untrustedReason = "Bundle is unsigned, but --trusted verification was requested.";
+    } else {
+      const matched = await findTrustedKeyByPublicKey(sigPub, options.trustStorePath);
+      if (!matched) {
+        untrustedReason = "Bundle is not signed by any key in the local trust store.";
+      } else {
+        expectedKey = matched.publicKeyBase64;
+      }
+    }
+  }
+
+  const scanOpts = expectedKey !== undefined ? { expectedPublicKeyBase64: expectedKey } : undefined;
+  const findings: SecurityFinding[] = await scanBundle(parsed.bundle, scanOpts);
+  if (untrustedReason) {
+    findings.unshift({
+      ruleId: "SNX-05",
+      title: "Untrusted Bundle Signer",
+      severity: "critical",
+      seq: parsed.bundle.events.length,
+      summary: untrustedReason,
+      evidence: { requireTrusted: true },
+    });
+  }
   const summary = summarizeBundle(parsed.bundle, findings);
   const hasHighOrCritical =
     summary.findingsBySeverity.critical > 0 || summary.findingsBySeverity.high > 0;

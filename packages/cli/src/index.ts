@@ -8,17 +8,19 @@ import {
   parsePolicy,
   redactSecrets,
 } from "@snarx/core";
+import { startHttpProxy } from "./http-proxy.js";
 import { defaultSigningKeyPath, loadOrCreateSigningKey } from "./keys.js";
 import { runProxy } from "./proxy.js";
 import { executeReplay } from "./replay.js";
 import type { SandboxConfig, SandboxProfile } from "./sandbox.js";
 import { executeScan } from "./scan.js";
+import { addTrustedKey, defaultTrustStorePath, loadTrustStore, removeTrustedKey } from "./trust.js";
 
 function printHelp(): void {
   console.log(`snarx v${SNARX_SCHEMA_VERSION} — Local-first AI agent security sandbox & debugger
 
 Usage:
-  snarx scan <file.snarx> [--pubkey <base64>] [--json]
+  snarx scan <file.snarx> [--pubkey <base64>] [--trusted] [--trust-store <path>] [--json]
       Verify bundle integrity and run deterministic security detectors.
 
   snarx replay <file.snarx> [--policy <policy.json>] [--json]
@@ -29,8 +31,14 @@ Usage:
       optionally contain it in a fail-closed Linux sandbox, redact secrets,
       and write a signed .snarx trace bundle on exit.
 
+  snarx proxy-http --upstream <url> [--port <port>] [--out <file.snarx>] [--server <name>] [--policy <policy.json>] [--audit] [--key <path>] [--ephemeral-key] [--no-sign]
+      Run a localhost (127.0.0.1) Streamable HTTP MCP firewall proxy in front of an upstream MCP URL.
+
   snarx keygen [--out <path>]
       Create or display the persistent local Ed25519 signing key.
+
+  snarx trust <add|list|remove> [args...] [--trust-store <path>]
+      Manage trusted Ed25519 public keys for snarx scan --trusted.
 
   snarx redact-check <text>
       Verify secret redaction locally.
@@ -84,10 +92,48 @@ async function main(): Promise<void> {
     process.exit(0);
   }
 
+  if (command === "trust") {
+    const rest = args.slice(1);
+    let storePath = defaultTrustStorePath();
+    const positional: string[] = [];
+
+    for (let i = 0; i < rest.length; i++) {
+      const arg = rest[i];
+      if (!arg) continue;
+      if (arg === "--trust-store" && rest[i + 1]) {
+        storePath = rest[i + 1] ?? storePath;
+        i += 1;
+      } else {
+        positional.push(arg);
+      }
+    }
+
+    const sub = positional[0];
+    if (sub === "list") {
+      const entries = await loadTrustStore(storePath);
+      console.log(JSON.stringify(entries, null, 2));
+      process.exit(0);
+    }
+    if (sub === "add" && positional[1] && positional[2]) {
+      const entry = await addTrustedKey(positional[1], positional[2], storePath);
+      console.log(JSON.stringify(entry, null, 2));
+      process.exit(0);
+    }
+    if (sub === "remove" && positional[1]) {
+      const removed = await removeTrustedKey(positional[1], storePath);
+      console.log(JSON.stringify({ removed, name: positional[1] }, null, 2));
+      process.exit(removed ? 0 : 1);
+    }
+    console.error("snarx trust: expected `add <name> <pubkey>`, `list`, or `remove <name>`");
+    process.exit(2);
+  }
+
   if (command === "scan") {
     const rest = args.slice(1);
     const json = rest.includes("--json");
+    const requireTrusted = rest.includes("--trusted");
     let pubkey: string | undefined;
+    let trustStorePath: string | undefined;
     let filePath: string | undefined;
 
     for (let i = 0; i < rest.length; i++) {
@@ -95,6 +141,9 @@ async function main(): Promise<void> {
       if (!arg) continue;
       if (arg === "--pubkey" && rest[i + 1]) {
         pubkey = rest[i + 1];
+        i += 1;
+      } else if (arg === "--trust-store" && rest[i + 1]) {
+        trustStorePath = rest[i + 1];
         i += 1;
       } else if (!arg.startsWith("-") && !filePath) {
         filePath = arg;
@@ -105,7 +154,13 @@ async function main(): Promise<void> {
       console.error("snarx scan: missing <file.snarx> argument");
       process.exit(2);
     }
-    const scanOptions = pubkey !== undefined ? { json, expectedPublicKeyBase64: pubkey } : { json };
+    const scanOptions: Parameters<typeof executeScan>[1] = { json, requireTrusted };
+    if (pubkey !== undefined) {
+      scanOptions.expectedPublicKeyBase64 = pubkey;
+    }
+    if (trustStorePath !== undefined) {
+      scanOptions.trustStorePath = trustStorePath;
+    }
     const result = await executeScan(filePath, scanOptions);
     if (result.stdout) process.stdout.write(result.stdout);
     if (result.stderr) process.stderr.write(result.stderr);
@@ -251,6 +306,103 @@ async function main(): Promise<void> {
 
     const exitCode = await runProxy(proxyOptions);
     process.exit(exitCode);
+  }
+
+  if (command === "proxy-http") {
+    const rest = args.slice(1);
+    let upstreamUrl: string | undefined;
+    let port = 8787;
+    let outPath = `snarx-http-${Date.now()}.snarx`;
+    let serverName = "http-mcp";
+    let sign = true;
+    let audit = false;
+    let policyPath: string | undefined;
+    let keyPath: string | undefined;
+    let ephemeralKey = false;
+
+    for (let i = 0; i < rest.length; i++) {
+      const flag = rest[i];
+      if (flag === "--upstream" && rest[i + 1]) {
+        upstreamUrl = rest[i + 1];
+        i += 1;
+      } else if (flag === "--port" && rest[i + 1]) {
+        const parsedPort = Number.parseInt(rest[i + 1] ?? "", 10);
+        if (!Number.isInteger(parsedPort) || parsedPort < 0 || parsedPort > 65535) {
+          console.error(`snarx proxy-http: invalid --port "${String(rest[i + 1])}"`);
+          process.exit(2);
+        }
+        port = parsedPort;
+        i += 1;
+      } else if (flag === "--out" && rest[i + 1]) {
+        outPath = rest[i + 1] ?? outPath;
+        i += 1;
+      } else if (flag === "--server" && rest[i + 1]) {
+        serverName = rest[i + 1] ?? serverName;
+        i += 1;
+      } else if (flag === "--policy" && rest[i + 1]) {
+        policyPath = rest[i + 1];
+        i += 1;
+      } else if (flag === "--key" && rest[i + 1]) {
+        keyPath = rest[i + 1];
+        i += 1;
+      } else if (flag === "--ephemeral-key") {
+        ephemeralKey = true;
+      } else if (flag === "--no-sign") {
+        sign = false;
+      } else if (flag === "--audit") {
+        audit = true;
+      }
+    }
+
+    if (!upstreamUrl) {
+      console.error("snarx proxy-http: missing required --upstream <url>");
+      process.exit(2);
+    }
+
+    let policy: SnarxPolicy = DEFAULT_POLICY;
+    if (policyPath) {
+      const rawPolicy = await readFile(policyPath, "utf8");
+      const parsedPolicy = parsePolicy(rawPolicy);
+      if (!parsedPolicy.ok) {
+        console.error(`snarx proxy-http: invalid policy "${policyPath}" — ${parsedPolicy.error}`);
+        process.exit(2);
+      }
+      policy = parsedPolicy.policy;
+    }
+    if (audit) {
+      policy = { ...policy, mode: "audit" };
+    }
+
+    let keyPair: Awaited<ReturnType<typeof loadOrCreateSigningKey>>["keyPair"] | undefined;
+    if (sign && !ephemeralKey) {
+      const loaded = await loadOrCreateSigningKey(keyPath ?? defaultSigningKeyPath());
+      keyPair = loaded.keyPair;
+    }
+
+    const httpOptions: Parameters<typeof startHttpProxy>[0] = {
+      upstreamUrl,
+      port,
+      outPath,
+      serverName,
+      sign,
+      policy,
+    };
+    if (keyPair !== undefined) {
+      httpOptions.keyPair = keyPair;
+    }
+
+    const handle = await startHttpProxy(httpOptions);
+    process.stderr.write(
+      `[snarx] HTTP MCP firewall listening on ${handle.url} -> ${upstreamUrl}\n`,
+    );
+
+    const shutdown = async () => {
+      await handle.close();
+      process.exit(0);
+    };
+    process.on("SIGINT", () => void shutdown());
+    process.on("SIGTERM", () => void shutdown());
+    return;
   }
 
   console.error(`snarx: unknown command "${command}". Run "snarx --help" for usage.`);
