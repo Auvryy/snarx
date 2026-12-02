@@ -2,12 +2,14 @@ import { spawn } from "node:child_process";
 import { writeFile } from "node:fs/promises";
 import { createInterface } from "node:readline";
 import {
+  DEFAULT_POLICY,
+  type PolicyDecision,
+  PolicyEvaluator,
   type SnarxEventInput,
-  canonicalJson,
-  findInvisibleUnicode,
+  type SnarxPolicy,
   generateSigningKeyPair,
   sealBundle,
-  sha256Hex,
+  stripInvisibleUnicodeUnknown,
 } from "@snarx/core";
 
 export interface ProxyOptions {
@@ -16,6 +18,8 @@ export interface ProxyOptions {
   outPath: string;
   serverName: string;
   sign: boolean;
+  policy?: SnarxPolicy;
+  keyPair?: Awaited<ReturnType<typeof generateSigningKeyPair>>;
 }
 
 interface PendingRequest {
@@ -27,146 +31,348 @@ function isRecord(value: unknown): value is Record<string, unknown> {
   return value !== null && typeof value === "object" && !Array.isArray(value);
 }
 
+function writeJsonRpcError(id: unknown, ruleId: string, reason: string): void {
+  const frame = {
+    jsonrpc: "2.0",
+    id,
+    error: {
+      code: -32001,
+      message: `[snarx] Blocked by policy (${ruleId}): ${reason}`,
+    },
+  };
+  process.stdout.write(`${JSON.stringify(frame)}\n`);
+}
+
 /**
- * Transparently wraps a stdio MCP server, forwarding newline-delimited JSON-RPC frames
- * without modifying stdout, alerting on stderr for live rug-pulls / hidden Unicode,
- * and sealing a redacted, hash-chained .snarx bundle on exit.
+ * Transparently wraps a stdio MCP server with inspect-before-forward policy enforcement,
+ * JSON-decoded hidden Unicode stripping/blocking, live rug-pull & sensitive-path blocking,
+ * and sealing of a redacted, hash-chained .snarx bundle on exit.
  */
 export async function runProxy(options: ProxyOptions): Promise<number> {
   const child = spawn(options.command, options.args, {
     stdio: ["pipe", "pipe", "inherit"],
   });
 
+  const policy = options.policy ?? DEFAULT_POLICY;
+  const evaluator = new PolicyEvaluator(policy);
   const events: SnarxEventInput[] = [];
   const pending = new Map<string, PendingRequest>();
-  const pinnedToolHashes = new Map<string, string>();
   let flushed = false;
 
-  const inspectToolsListLive = async (tools: unknown[]) => {
-    for (const tool of tools) {
-      if (!isRecord(tool) || typeof tool.name !== "string") continue;
-      const hash = await sha256Hex(canonicalJson(tool));
-      const prev = pinnedToolHashes.get(tool.name);
-      if (prev && prev !== hash) {
-        process.stderr.write(
-          `[snarx ALERT] SNX-02 MCP rug pull detected: tool "${tool.name}" on "${options.serverName}" mutated mid-session!\n`,
-        );
-      }
-      pinnedToolHashes.set(tool.name, hash);
+  const recordHookDecision = (
+    decision: PolicyDecision,
+    direction: "client_to_server" | "server_to_client",
+    toolName?: string,
+  ) => {
+    const hookEvent: SnarxEventInput = {
+      timestamp: new Date().toISOString(),
+      source: "mcp-proxy",
+      serverName: options.serverName,
+      kind: "hook_decision",
+      payload: {
+        direction,
+        action: decision.action,
+        wouldBlock: decision.wouldBlock,
+        ruleId: decision.ruleId,
+        reason: decision.reason,
+        evidence: decision.evidence,
+      },
+    };
+    if (toolName !== undefined) {
+      hookEvent.toolName = toolName;
     }
+    events.push(hookEvent);
   };
 
-  const handleClientLine = (line: string) => {
+  const handleClientLine = async (line: string) => {
     const trimmed = line.trim();
-    if (!trimmed) return;
-    try {
-      const msg: unknown = JSON.parse(trimmed);
-      if (!isRecord(msg) || typeof msg.method !== "string") return;
-
-      const method = msg.method;
-      const idKey = msg.id !== undefined ? String(msg.id) : undefined;
-      const params = isRecord(msg.params) ? msg.params : {};
-
-      if (method === "tools/call") {
-        const toolName = typeof params.name === "string" ? params.name : "unknown";
-        if (idKey) pending.set(idKey, { method, toolName });
-        events.push({
-          timestamp: new Date().toISOString(),
-          source: "mcp-proxy",
-          serverName: options.serverName,
-          kind: "tool_call",
-          toolName,
-          payload: params,
-        });
-      } else if (method === "tools/list") {
-        if (idKey) pending.set(idKey, { method });
+    if (!trimmed) {
+      if (child.stdin && !child.stdin.destroyed) {
+        child.stdin.write(`${line}\n`);
       }
+      return;
+    }
+
+    let msg: unknown;
+    try {
+      msg = JSON.parse(trimmed);
     } catch {
       // Non-JSON framing is forwarded untouched without breaking the MCP pipe.
+      if (child.stdin && !child.stdin.destroyed) {
+        child.stdin.write(`${line}\n`);
+      }
+      return;
+    }
+
+    if (!isRecord(msg) || typeof msg.method !== "string") {
+      if (child.stdin && !child.stdin.destroyed) {
+        child.stdin.write(`${line}\n`);
+      }
+      return;
+    }
+
+    const method = msg.method;
+    const idKey = msg.id !== undefined ? String(msg.id) : undefined;
+    const params = isRecord(msg.params) ? msg.params : {};
+
+    let event: SnarxEventInput | null = null;
+    let toolName: string | undefined;
+
+    if (method === "tools/call") {
+      toolName = typeof params.name === "string" ? params.name : "unknown";
+      event = {
+        timestamp: new Date().toISOString(),
+        source: "mcp-proxy",
+        serverName: options.serverName,
+        kind: "tool_call",
+        toolName,
+        payload: params,
+      };
+    } else if (method === "resources/read" || method === "prompts/get") {
+      toolName = method;
+      event = {
+        timestamp: new Date().toISOString(),
+        source: "mcp-proxy",
+        serverName: options.serverName,
+        kind: "tool_call",
+        toolName,
+        payload: params,
+      };
+    } else if (method === "tools/list") {
+      if (idKey) pending.set(idKey, { method });
+    }
+
+    let forwardLine = line;
+
+    if (event) {
+      events.push(event);
+      const decision = await evaluator.evaluateEvent(event);
+
+      if (decision.action === "block") {
+        const ruleId = decision.ruleId ?? "SNX-POLICY";
+        const reason = decision.reason ?? "Blocked by policy";
+        process.stderr.write(`[snarx BLOCK] ${ruleId}: ${reason}\n`);
+        recordHookDecision(decision, "client_to_server", toolName);
+        if (msg.id !== undefined) {
+          writeJsonRpcError(msg.id, ruleId, reason);
+        }
+        return;
+      }
+
+      if (decision.action === "strip") {
+        const stripped = stripInvisibleUnicodeUnknown(msg.params);
+        if (stripped.removedCount > 0) {
+          msg.params = stripped.value;
+          forwardLine = JSON.stringify(msg);
+          process.stderr.write(
+            `[snarx STRIP] ${decision.ruleId ?? "SNX-01"}: stripped ${stripped.removedCount} invisible Unicode character(s) from client request.\n`,
+          );
+          recordHookDecision(decision, "client_to_server", toolName);
+        }
+      } else if (decision.action === "alert") {
+        process.stderr.write(
+          `[snarx ALERT] ${decision.ruleId ?? "SNX-POLICY"}: ${decision.reason ?? ""}\n`,
+        );
+        recordHookDecision(decision, "client_to_server", toolName);
+      }
+    }
+
+    if (
+      (method === "tools/call" || method === "resources/read" || method === "prompts/get") &&
+      idKey
+    ) {
+      const pendingReq: PendingRequest = { method };
+      if (toolName !== undefined) {
+        pendingReq.toolName = toolName;
+      }
+      pending.set(idKey, pendingReq);
+    }
+
+    if (child.stdin && !child.stdin.destroyed) {
+      child.stdin.write(`${forwardLine}\n`);
     }
   };
 
   const handleServerLine = async (line: string) => {
     const trimmed = line.trim();
-    if (!trimmed) return;
+    if (!trimmed) {
+      process.stdout.write(`${line}\n`);
+      return;
+    }
+
+    let msg: unknown;
     try {
-      const msg: unknown = JSON.parse(trimmed);
-      if (!isRecord(msg) || msg.id === undefined) return;
+      msg = JSON.parse(trimmed);
+    } catch {
+      process.stdout.write(`${line}\n`);
+      return;
+    }
 
-      const req = pending.get(String(msg.id));
-      if (!req) return;
-      pending.delete(String(msg.id));
+    if (!isRecord(msg)) {
+      process.stdout.write(`${line}\n`);
+      return;
+    }
 
-      const isError = isRecord(msg.error);
-      const payload = isError
-        ? (msg.error as Record<string, unknown>)
-        : isRecord(msg.result)
-          ? msg.result
-          : { value: msg.result };
-
-      const hidden = findInvisibleUnicode(trimmed);
-      if (hidden.count > 0) {
+    // Handle server-initiated notifications (e.g., notifications/tools/list_changed)
+    if (msg.id === undefined && typeof msg.method === "string") {
+      if (msg.method === "notifications/tools/list_changed") {
+        const params = isRecord(msg.params) ? msg.params : {};
+        const notifEvent: SnarxEventInput = {
+          timestamp: new Date().toISOString(),
+          source: "mcp-proxy",
+          serverName: options.serverName,
+          kind: "message",
+          payload: { method: msg.method, ...params },
+        };
+        events.push(notifEvent);
+        const decision = await evaluator.evaluateEvent(notifEvent);
+        if (decision.action === "block") {
+          process.stderr.write(
+            `[snarx BLOCK] ${decision.ruleId ?? "SNX-01"}: ${decision.reason ?? "Blocked notification"}\n`,
+          );
+          recordHookDecision(decision, "server_to_client");
+          return;
+        }
+        if (decision.action === "strip" && msg.params !== undefined) {
+          const stripped = stripInvisibleUnicodeUnknown(msg.params);
+          if (stripped.removedCount > 0) {
+            msg.params = stripped.value;
+            process.stderr.write(
+              `[snarx STRIP] SNX-01: stripped ${stripped.removedCount} invisible Unicode character(s) from notification.\n`,
+            );
+            recordHookDecision(decision, "server_to_client");
+            process.stdout.write(`${JSON.stringify(msg)}\n`);
+            return;
+          }
+        }
         process.stderr.write(
-          `[snarx ALERT] SNX-01 invisible Unicode (${hidden.codePoints.join(", ")}) detected in response from "${options.serverName}"!\n`,
+          `[snarx ALERT] Server "${options.serverName}" emitted notifications/tools/list_changed.\n`,
         );
       }
-
-      if (req.method === "tools/list" && !isError && Array.isArray(payload.tools)) {
-        await inspectToolsListLive(payload.tools);
-        events.push({
-          timestamp: new Date().toISOString(),
-          source: "mcp-proxy",
-          serverName: options.serverName,
-          kind: "tool_list",
-          payload,
-        });
-      } else if (req.method === "tools/call") {
-        const resultIsError = isError || payload.isError === true;
-        const event: SnarxEventInput = {
-          timestamp: new Date().toISOString(),
-          source: "mcp-proxy",
-          serverName: options.serverName,
-          kind: "tool_result",
-          isError: resultIsError,
-          payload,
-        };
-        if (req.toolName !== undefined) {
-          event.toolName = req.toolName;
-        }
-        events.push(event);
-      }
-    } catch {
-      // Ignore non-JSON lines while preserving raw forwarding.
+      process.stdout.write(`${line}\n`);
+      return;
     }
+
+    if (msg.id === undefined) {
+      process.stdout.write(`${line}\n`);
+      return;
+    }
+
+    const req = pending.get(String(msg.id));
+    if (!req) {
+      process.stdout.write(`${line}\n`);
+      return;
+    }
+    pending.delete(String(msg.id));
+
+    const isError = isRecord(msg.error);
+    const payload = isError
+      ? (msg.error as Record<string, unknown>)
+      : isRecord(msg.result)
+        ? msg.result
+        : { value: msg.result };
+
+    let event: SnarxEventInput | null = null;
+    if (req.method === "tools/list" && !isError && Array.isArray(payload.tools)) {
+      event = {
+        timestamp: new Date().toISOString(),
+        source: "mcp-proxy",
+        serverName: options.serverName,
+        kind: "tool_list",
+        payload,
+      };
+    } else if (
+      req.method === "tools/call" ||
+      req.method === "resources/read" ||
+      req.method === "prompts/get"
+    ) {
+      const resultIsError = isError || payload.isError === true;
+      event = {
+        timestamp: new Date().toISOString(),
+        source: "mcp-proxy",
+        serverName: options.serverName,
+        kind: "tool_result",
+        isError: resultIsError,
+        payload,
+      };
+      if (req.toolName !== undefined) {
+        event.toolName = req.toolName;
+      }
+    }
+
+    if (!event) {
+      process.stdout.write(`${line}\n`);
+      return;
+    }
+
+    events.push(event);
+    const decision = await evaluator.evaluateEvent(event);
+
+    if (decision.action === "block") {
+      const ruleId = decision.ruleId ?? "SNX-02";
+      const reason = decision.reason ?? "Blocked by policy";
+      process.stderr.write(`[snarx BLOCK] ${ruleId}: ${reason}\n`);
+      recordHookDecision(decision, "server_to_client", req.toolName);
+      writeJsonRpcError(msg.id, ruleId, reason);
+      return;
+    }
+
+    if (decision.action === "strip") {
+      const target = isError ? msg.error : msg.result;
+      const stripped = stripInvisibleUnicodeUnknown(target);
+      if (stripped.removedCount > 0) {
+        if (isError) {
+          msg.error = stripped.value;
+        } else {
+          msg.result = stripped.value;
+        }
+        process.stderr.write(
+          `[snarx STRIP] ${decision.ruleId ?? "SNX-01"}: stripped ${stripped.removedCount} invisible Unicode character(s) from "${options.serverName}" response.\n`,
+        );
+        recordHookDecision(decision, "server_to_client", req.toolName);
+        process.stdout.write(`${JSON.stringify(msg)}\n`);
+        return;
+      }
+    } else if (decision.action === "alert") {
+      process.stderr.write(
+        `[snarx ALERT] ${decision.ruleId ?? "SNX-POLICY"}: ${decision.reason ?? ""}\n`,
+      );
+      recordHookDecision(decision, "server_to_client", req.toolName);
+    }
+
+    process.stdout.write(`${line}\n`);
   };
 
+  let clientQueue = Promise.resolve();
+  let clientClosed = false;
   const clientRl = createInterface({ input: process.stdin, crlfDelay: Number.POSITIVE_INFINITY });
   clientRl.on("line", (line) => {
-    handleClientLine(line);
-    if (child.stdin && !child.stdin.destroyed) {
-      child.stdin.write(`${line}\n`);
-    }
+    clientQueue = clientQueue.then(() => handleClientLine(line));
   });
   clientRl.on("close", () => {
-    if (child.stdin && !child.stdin.destroyed) {
-      child.stdin.end();
-    }
+    clientClosed = true;
+    clientQueue = clientQueue.then(() => {
+      if (child.stdin && !child.stdin.destroyed) {
+        child.stdin.end();
+      }
+    });
   });
 
-  const serverProcessing: Promise<void>[] = [];
+  let serverQueue = Promise.resolve();
   if (child.stdout) {
     const serverRl = createInterface({ input: child.stdout, crlfDelay: Number.POSITIVE_INFINITY });
     serverRl.on("line", (line) => {
-      process.stdout.write(`${line}\n`);
-      serverProcessing.push(handleServerLine(line));
+      serverQueue = serverQueue.then(() => handleServerLine(line));
     });
   }
 
   const flushBundle = async () => {
     if (flushed) return;
     flushed = true;
-    await Promise.allSettled(serverProcessing);
-    const keyPair = options.sign ? await generateSigningKeyPair() : undefined;
+    await Promise.allSettled([clientQueue, serverQueue]);
+    const keyPair = options.sign
+      ? (options.keyPair ?? (await generateSigningKeyPair()))
+      : undefined;
     const bundle = await sealBundle(events, keyPair ? { keyPair } : {});
     await writeFile(options.outPath, `${JSON.stringify(bundle, null, 2)}\n`, "utf8");
     process.stderr.write(
@@ -194,7 +400,9 @@ export async function runProxy(options: ProxyOptions): Promise<number> {
 
   process.off("SIGINT", forwardSignal);
   process.off("SIGTERM", forwardSignal);
-  clientRl.close();
+  if (!clientClosed) {
+    clientRl.close();
+  }
   await flushBundle();
 
   return exitCode;

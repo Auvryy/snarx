@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 import { basename } from "node:path";
-import { SNARX_SCHEMA_VERSION, redactSecrets } from "@snarx/core";
+import { DEFAULT_POLICY, SNARX_SCHEMA_VERSION, redactSecrets } from "@snarx/core";
 import { runProxy } from "./proxy.js";
 import { executeScan } from "./scan.js";
 
@@ -11,8 +11,8 @@ Usage:
   snarx scan <file.snarx> [--json]
       Verify bundle integrity and run deterministic security detectors.
 
-  snarx proxy [--out <file.snarx>] [--server <name>] [--no-sign] -- <mcp-cmd> [args...]
-      Transparently wrap a stdio MCP server, alert on live rug pulls/hidden Unicode,
+  snarx proxy [--out <file.snarx>] [--server <name>] [--audit] [--no-sign] -- <mcp-cmd> [args...]
+      Transparently wrap a stdio MCP server, enforce security policies live,
       redact secrets, and write a signed .snarx trace bundle on exit.
 
   snarx redact-check <text>
@@ -76,6 +76,7 @@ async function main(): Promise<void> {
     let outPath = `snarx-session-${Date.now()}.snarx`;
     let serverName = basename(targetCmd);
     let sign = true;
+    let audit = false;
 
     for (let i = 0; i < flagArgs.length; i++) {
       const flag = flagArgs[i];
@@ -87,6 +88,8 @@ async function main(): Promise<void> {
         i += 1;
       } else if (flag === "--no-sign") {
         sign = false;
+      } else if (flag === "--audit") {
+        audit = true;
       }
     }
 
@@ -96,6 +99,7 @@ async function main(): Promise<void> {
       outPath,
       serverName,
       sign,
+      policy: audit ? { ...DEFAULT_POLICY, mode: "audit" } : DEFAULT_POLICY,
     });
     process.exit(exitCode);
   }
