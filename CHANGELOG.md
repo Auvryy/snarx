@@ -9,5 +9,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 - Initial monorepo scaffold (`packages/core`, `packages/cli`, `packages/sandbox-rs`, `apps/web`).
-- Project governance documentation (`README.md`, `CONTRIBUTING.md`, `SECURITY.md`, `LICENSE`, `docs/adr/`).
-- GitHub Actions CI workflow (Biome lint, TypeScript typecheck, Vitest, Rust cargo check/test, and web bundle-size budget check).
+- Project governance documentation (`README.md`, `CONTRIBUTING.md`, `SECURITY.md`, `LICENSE`, `docs/ROADMAP.md`, `docs/adr/`).
+- `packages/core`: canonical `.snarx` v0.1.0 schema, recursive secret redactor, SHA-256 hash chaining, Ed25519 Web Crypto signing/verification, deterministic detectors (`SNX-01`–`SNX-05`), and declarative `SnarxPolicy` + `replayBundle` engine.
+- `packages/cli`: inspect-before-forward MCP stdio firewall (`snarx proxy`), `snarx scan [--pubkey]`, `snarx replay [--policy]`, `snarx keygen`, crash-safe NDJSON journaling, and `--sandbox` integration.
+- `packages/sandbox-rs`: fail-closed Linux `bwrap` + Landlock probe launcher with `strict`, `workspace`, and `readonly` profiles, `--clearenv`, no-net default, and adversarial escape tests.
+- `apps/web`: offline React 19 trace & policy inspector with preloaded adversarial fixtures, drag-and-drop `.snarx` loading, trusted key pinning, and declarative policy editor.
+- GitHub Actions CI workflow (Biome lint, TypeScript typecheck, Vitest, Rust cargo check/test, and `< 600 KB` gzipped web bundle-size gate).
