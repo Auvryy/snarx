@@ -30,6 +30,8 @@ This file defines mandatory workflow, git hygiene, architecture, and security ru
    - Never commit real API keys, tokens, `.env` files, SSH/AWS/GPG credentials, database passwords, real agent session logs, or personal machine details (usernames, `/home/<user>` paths, hostnames, private IPs, personal emails).
    - Always use clearly fake/synthetic placeholder data in unit tests, docs, and `fixtures/`.
    - Always inspect `git diff` / `git status` before committing to ensure no sensitive files are accidentally staged.
+6. **Use plain-text commit bodies for clean PR descriptions.**
+   - Write a short plain-text commit body (no Markdown `#`/`##` headings, no `<!-- ... -->` HTML comments) so GitHub automatically fills the PR description cleanly. Do not re-add a PR template containing HTML placeholder comments or Markdown heading boilerplate.
 
 ---
 
