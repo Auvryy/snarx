@@ -13,6 +13,7 @@ import { loadOrCreateSigningKey } from "./keys.js";
 import { executeReplay } from "./replay.js";
 import { resolveSandboxBinary } from "./sandbox.js";
 import { executeScan } from "./scan.js";
+import { addTrustedKey, loadTrustStore, removeTrustedKey } from "./trust.js";
 
 const REPO_ROOT = resolve(import.meta.dirname, "../../..");
 const FIXTURES_DIR = join(REPO_ROOT, "fixtures");
@@ -502,6 +503,53 @@ describe("snarx proxy --sandbox fail-closed containment", () => {
     } finally {
       await rm(wsDir, { recursive: true, force: true });
       await rm(outsideDir, { recursive: true, force: true });
+    }
+  });
+});
+
+describe("persistent Ed25519 trust store and snarx scan --trusted", () => {
+  it("enforces trust store membership before and after add/remove", async () => {
+    const tempDir = await mkdtemp(join(tmpdir(), "snarx-trust-"));
+    const trustFile = join(tempDir, "trusted-keys.json");
+    const fixtureFile = join(FIXTURES_DIR, "runaway-loop.snarx");
+
+    try {
+      // Fails before key is added
+      const beforeAdd = await executeScan(fixtureFile, {
+        json: true,
+        requireTrusted: true,
+        trustStorePath: trustFile,
+      });
+      expect(beforeAdd.exitCode).toBe(1);
+      expect(beforeAdd.stdout).toContain("SNX-05");
+
+      const raw = await readFile(fixtureFile, "utf8");
+      const parsed = parseBundle(raw);
+      expect(parsed.ok).toBe(true);
+      if (!parsed.ok || !parsed.bundle.signature) return;
+
+      await addTrustedKey("demo-fixture-key", parsed.bundle.signature.publicKeyBase64, trustFile);
+      const list = await loadTrustStore(trustFile);
+      expect(list).toHaveLength(1);
+
+      const afterAdd = await executeScan(fixtureFile, {
+        json: true,
+        requireTrusted: true,
+        trustStorePath: trustFile,
+      });
+      expect(afterAdd.exitCode).toBe(0);
+
+      const removed = await removeTrustedKey("demo-fixture-key", trustFile);
+      expect(removed).toBe(true);
+
+      const afterRemove = await executeScan(fixtureFile, {
+        json: true,
+        requireTrusted: true,
+        trustStorePath: trustFile,
+      });
+      expect(afterRemove.exitCode).toBe(1);
+    } finally {
+      await rm(tempDir, { recursive: true, force: true });
     }
   });
 });

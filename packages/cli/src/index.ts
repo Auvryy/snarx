@@ -13,12 +13,13 @@ import { runProxy } from "./proxy.js";
 import { executeReplay } from "./replay.js";
 import type { SandboxConfig, SandboxProfile } from "./sandbox.js";
 import { executeScan } from "./scan.js";
+import { addTrustedKey, defaultTrustStorePath, loadTrustStore, removeTrustedKey } from "./trust.js";
 
 function printHelp(): void {
   console.log(`snarx v${SNARX_SCHEMA_VERSION} — Local-first AI agent security sandbox & debugger
 
 Usage:
-  snarx scan <file.snarx> [--pubkey <base64>] [--json]
+  snarx scan <file.snarx> [--pubkey <base64>] [--trusted] [--trust-store <path>] [--json]
       Verify bundle integrity and run deterministic security detectors.
 
   snarx replay <file.snarx> [--policy <policy.json>] [--json]
@@ -31,6 +32,9 @@ Usage:
 
   snarx keygen [--out <path>]
       Create or display the persistent local Ed25519 signing key.
+
+  snarx trust <add|list|remove> [args...] [--trust-store <path>]
+      Manage trusted Ed25519 public keys for snarx scan --trusted.
 
   snarx redact-check <text>
       Verify secret redaction locally.
@@ -84,10 +88,48 @@ async function main(): Promise<void> {
     process.exit(0);
   }
 
+  if (command === "trust") {
+    const rest = args.slice(1);
+    let storePath = defaultTrustStorePath();
+    const positional: string[] = [];
+
+    for (let i = 0; i < rest.length; i++) {
+      const arg = rest[i];
+      if (!arg) continue;
+      if (arg === "--trust-store" && rest[i + 1]) {
+        storePath = rest[i + 1] ?? storePath;
+        i += 1;
+      } else {
+        positional.push(arg);
+      }
+    }
+
+    const sub = positional[0];
+    if (sub === "list") {
+      const entries = await loadTrustStore(storePath);
+      console.log(JSON.stringify(entries, null, 2));
+      process.exit(0);
+    }
+    if (sub === "add" && positional[1] && positional[2]) {
+      const entry = await addTrustedKey(positional[1], positional[2], storePath);
+      console.log(JSON.stringify(entry, null, 2));
+      process.exit(0);
+    }
+    if (sub === "remove" && positional[1]) {
+      const removed = await removeTrustedKey(positional[1], storePath);
+      console.log(JSON.stringify({ removed, name: positional[1] }, null, 2));
+      process.exit(removed ? 0 : 1);
+    }
+    console.error("snarx trust: expected `add <name> <pubkey>`, `list`, or `remove <name>`");
+    process.exit(2);
+  }
+
   if (command === "scan") {
     const rest = args.slice(1);
     const json = rest.includes("--json");
+    const requireTrusted = rest.includes("--trusted");
     let pubkey: string | undefined;
+    let trustStorePath: string | undefined;
     let filePath: string | undefined;
 
     for (let i = 0; i < rest.length; i++) {
@@ -95,6 +137,9 @@ async function main(): Promise<void> {
       if (!arg) continue;
       if (arg === "--pubkey" && rest[i + 1]) {
         pubkey = rest[i + 1];
+        i += 1;
+      } else if (arg === "--trust-store" && rest[i + 1]) {
+        trustStorePath = rest[i + 1];
         i += 1;
       } else if (!arg.startsWith("-") && !filePath) {
         filePath = arg;
@@ -105,7 +150,13 @@ async function main(): Promise<void> {
       console.error("snarx scan: missing <file.snarx> argument");
       process.exit(2);
     }
-    const scanOptions = pubkey !== undefined ? { json, expectedPublicKeyBase64: pubkey } : { json };
+    const scanOptions: Parameters<typeof executeScan>[1] = { json, requireTrusted };
+    if (pubkey !== undefined) {
+      scanOptions.expectedPublicKeyBase64 = pubkey;
+    }
+    if (trustStorePath !== undefined) {
+      scanOptions.trustStorePath = trustStorePath;
+    }
     const result = await executeScan(filePath, scanOptions);
     if (result.stdout) process.stdout.write(result.stdout);
     if (result.stderr) process.stderr.write(result.stderr);
