@@ -51,14 +51,22 @@ snarx proxy --sandbox --sandbox-profile readonly --workspace . --out session.sna
 # Proxy in audit (alert-only) mode with a custom policy
 snarx proxy --audit --policy snarx.policy.json -- <mcp-cmd> [args...]
 
-# Verify bundle integrity, trusted public key, and deterministic security findings
-snarx scan session.snarx [--pubkey <base64>] [--json]
+# Run a localhost (127.0.0.1) Streamable HTTP MCP firewall proxy
+snarx proxy-http --upstream http://127.0.0.1:3000/mcp --port 8787 --out http-session.snarx
+
+# Verify bundle integrity, trust store membership, and deterministic security findings
+snarx scan session.snarx [--pubkey <base64>] [--trusted] [--json]
 
 # Replay a declarative policy offline against an existing trace
 snarx replay session.snarx [--policy snarx.policy.json] [--json]
 
 # Create or inspect the persistent local Ed25519 signing key
 snarx keygen [--out <path>]
+
+# Manage trusted Ed25519 public keys for snarx scan --trusted
+snarx trust add <name> <base64-pubkey>
+snarx trust list
+snarx trust remove <name>
 ```
 
 ---
