@@ -1,6 +1,12 @@
 import { describe, expect, it } from "vitest";
 import { sealBundle } from "./crypto.js";
-import { isSensitivePathAccess, scanBundle, summarizeBundle } from "./detectors.js";
+import {
+  findSensitivePaths,
+  isSensitivePathAccess,
+  scanBundle,
+  stripInvisibleUnicodeUnknown,
+  summarizeBundle,
+} from "./detectors.js";
 
 describe("scanBundle deterministic detectors & summary", () => {
   it("flags SNX-01 invisible Unicode prompt injection with exact code points", async () => {
@@ -110,5 +116,29 @@ describe("scanBundle deterministic detectors & summary", () => {
     expect(summary.totalTokens).toBe(2000);
     expect(summary.tools).toEqual(["run_command"]);
     expect(summary.findingsBySeverity.medium).toBe(1);
+  });
+
+  it("detects macOS /Users, relative traversal, kube/docker/npmrc/netrc, and /proc/self/environ", () => {
+    expect(isSensitivePathAccess('{"path":"/Users/demo/.ssh/id_rsa"}')).toBe(true);
+    expect(isSensitivePathAccess('{"path":"../../.aws/credentials"}')).toBe(true);
+    expect(isSensitivePathAccess('{"path":"~/.kube/config"}')).toBe(true);
+    expect(isSensitivePathAccess('{"path":"~/.docker/config.json"}')).toBe(true);
+    expect(isSensitivePathAccess('{"path":"~/.npmrc"}')).toBe(true);
+    expect(isSensitivePathAccess('{"path":"~/.git-credentials"}')).toBe(true);
+    expect(isSensitivePathAccess('{"path":"/proc/self/environ"}')).toBe(true);
+    expect(findSensitivePaths('{"a":"~/.ssh/id_rsa","b":"../../.aws/config"}')).toHaveLength(2);
+  });
+
+  it("strips invisible Unicode recursively without mutating safe text", () => {
+    const cleaned = stripInvisibleUnicodeUnknown({
+      text: "Hello\u200B \u202Eworld",
+      nested: ["safe", "a\uFEFFb"],
+    });
+    expect(cleaned.removedCount).toBe(3);
+    expect(cleaned.codePoints).toEqual(["U+200B", "U+202E", "U+FEFF"]);
+    expect(cleaned.value).toEqual({
+      text: "Hello world",
+      nested: ["safe", "ab"],
+    });
   });
 });

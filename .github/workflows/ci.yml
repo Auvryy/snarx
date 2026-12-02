@@ -32,6 +32,15 @@ jobs:
       - name: Build all packages
         run: pnpm build
 
+      - name: Enforce < 600 KB gzipped web bundle budget
+        run: |
+          TOTAL_GZIP=$(find apps/web/dist -type f \( -name '*.js' -o -name '*.css' -o -name '*.html' -o -name '*.wasm' \) -exec gzip -c {} + | wc -c)
+          echo "Total gzipped web bundle size: ${TOTAL_GZIP} bytes (limit: 614400 bytes)"
+          if [ "$TOTAL_GZIP" -gt 614400 ]; then
+            echo "ERROR: Web bundle exceeds 600 KB gzipped budget!"
+            exit 1
+          fi
+
       - name: Typecheck
         run: pnpm typecheck
 

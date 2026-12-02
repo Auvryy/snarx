@@ -3,6 +3,7 @@ import { parseBundle, scanBundle, summarizeBundle } from "@snarx/core";
 
 export interface ScanCommandOptions {
   json?: boolean;
+  expectedPublicKeyBase64?: string;
 }
 
 export interface ScanCommandOutput {
@@ -35,7 +36,11 @@ export async function executeScan(
     };
   }
 
-  const findings = await scanBundle(parsed.bundle);
+  const scanOpts =
+    options.expectedPublicKeyBase64 !== undefined
+      ? { expectedPublicKeyBase64: options.expectedPublicKeyBase64 }
+      : undefined;
+  const findings = await scanBundle(parsed.bundle, scanOpts);
   const summary = summarizeBundle(parsed.bundle, findings);
   const hasHighOrCritical =
     summary.findingsBySeverity.critical > 0 || summary.findingsBySeverity.high > 0;

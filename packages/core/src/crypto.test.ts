@@ -1,7 +1,10 @@
 import { describe, expect, it } from "vitest";
 import {
   canonicalJson,
+  exportPublicKeyBase64,
+  exportSigningKeyPairJwk,
   generateSigningKeyPair,
+  importSigningKeyPairJwk,
   parseBundle,
   sealBundle,
   verifyBundle,
@@ -107,10 +110,54 @@ describe("canonicalJson, parseBundle, sealBundle & verifyBundle", () => {
           schemaVersion: "9.9.9",
           bundleId: "x",
           createdAt: "now",
+          redacted: true,
+          redactedCount: 0,
           rootHash: "0".repeat(64),
           events: [],
         }),
       ).ok,
     ).toBe(false);
+    expect(
+      parseBundle(
+        JSON.stringify({
+          schemaVersion: "0.1.0",
+          bundleId: "x",
+          createdAt: "now",
+          redacted: true,
+          redactedCount: 0,
+          rootHash: "z".repeat(64),
+          events: [],
+        }),
+      ).ok,
+    ).toBe(false);
+  });
+
+  it("supports JWK key round-trip and rejects mismatched expectedPublicKeyBase64", async () => {
+    const keyPair = await generateSigningKeyPair();
+    const jwk = await exportSigningKeyPairJwk(keyPair);
+    const restored = await importSigningKeyPairJwk(jwk);
+    const expectedPub = await exportPublicKeyBase64(restored.publicKey);
+
+    const bundle = await sealBundle(
+      [
+        {
+          timestamp: "2026-11-25T10:00:00Z",
+          source: "mcp-proxy",
+          kind: "message",
+          payload: { text: "signed with persistent key" },
+        },
+      ],
+      { keyPair: restored },
+    );
+
+    const okRes = await verifyBundle(bundle, { expectedPublicKeyBase64: expectedPub });
+    expect(okRes.valid).toBe(true);
+    expect(okRes.signatureValid).toBe(true);
+
+    const otherKey = await generateSigningKeyPair();
+    const wrongPub = await exportPublicKeyBase64(otherKey.publicKey);
+    const badRes = await verifyBundle(bundle, { expectedPublicKeyBase64: wrongPub });
+    expect(badRes.valid).toBe(false);
+    expect(badRes.signatureValid).toBe(false);
   });
 });

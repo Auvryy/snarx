@@ -1,9 +1,17 @@
 const SECRET_PATTERNS: readonly { label: string; regex: RegExp }[] = [
   { label: "ANTHROPIC_KEY", regex: /\bsk-ant-[A-Za-z0-9_-]{16,}\b/g },
+  { label: "STRIPE_KEY", regex: /\b(?:sk|rk)_(?:live|test)_[A-Za-z0-9]{16,}\b/g },
   { label: "OPENAI_KEY", regex: /\bsk-[A-Za-z0-9_-]{16,}\b/g },
   { label: "GOOGLE_API_KEY", regex: /\bAIza[0-9A-Za-z_-]{35}\b/g },
   { label: "GITHUB_TOKEN", regex: /\bgh[pousr]_[A-Za-z0-9]{20,}\b/g },
+  { label: "SLACK_TOKEN", regex: /\bxox[baprs]-[A-Za-z0-9-]{10,}\b/g },
+  { label: "NPM_TOKEN", regex: /\bnpm_[A-Za-z0-9]{20,}\b/g },
+  { label: "HUGGINGFACE_TOKEN", regex: /\bhf_[A-Za-z0-9]{20,}\b/g },
   { label: "AWS_ACCESS_KEY", regex: /\bAKIA[0-9A-Z]{16}\b/g },
+  {
+    label: "JWT_TOKEN",
+    regex: /\beyJ[A-Za-z0-9_-]{10,}\.eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\b/g,
+  },
   { label: "BEARER_TOKEN", regex: /\bBearer\s+[A-Za-z0-9._-]{20,}\b/g },
   {
     label: "DATABASE_URL",
