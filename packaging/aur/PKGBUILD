@@ -1,0 +1,47 @@
+pkgname=snarx
+pkgver=0.1.0
+pkgrel=1
+pkgdesc="Local-first MCP Firewall, Linux Sandbox, and Flight Recorder for AI coding agents"
+arch=('x86_64' 'aarch64')
+url="https://github.com/Auvryy/snarx"
+license=('Apache-2.0')
+depends=('nodejs>=22' 'bubblewrap')
+makedepends=('pnpm' 'cargo')
+source=("${pkgname}-${pkgver}.tar.gz::${url}/archive/refs/tags/v${pkgver}.tar.gz")
+sha256sums=('SKIP')
+
+build() {
+  cd "${srcdir}/${pkgname}-${pkgver}"
+  pnpm install --frozen-lockfile
+  pnpm build
+  cargo build --release --manifest-path packages/sandbox-rs/Cargo.toml
+}
+
+check() {
+  cd "${srcdir}/${pkgname}-${pkgver}"
+  pnpm check
+  cargo test --manifest-path packages/sandbox-rs/Cargo.toml
+}
+
+package() {
+  cd "${srcdir}/${pkgname}-${pkgver}"
+
+  install -Dm755 "packages/sandbox-rs/target/release/snarx-sandbox" \
+    "${pkgdir}/usr/bin/snarx-sandbox"
+
+  install -d "${pkgdir}/usr/lib/${pkgname}"
+  cp -a packages/core/dist "${pkgdir}/usr/lib/${pkgname}/core-dist"
+  cp -a packages/cli/dist "${pkgdir}/usr/lib/${pkgname}/cli-dist"
+  install -Dm644 packages/core/package.json "${pkgdir}/usr/lib/${pkgname}/core-package.json"
+  install -Dm644 packages/cli/package.json "${pkgdir}/usr/lib/${pkgname}/cli-package.json"
+
+  install -d "${pkgdir}/usr/bin"
+  cat <<'EOF' > "${pkgdir}/usr/bin/snarx"
+#!/usr/bin/env sh
+exec node /usr/lib/snarx/cli-dist/index.js "$@"
+EOF
+  chmod 755 "${pkgdir}/usr/bin/snarx"
+
+  install -Dm644 LICENSE "${pkgdir}/usr/share/licenses/${pkgname}/LICENSE"
+  install -Dm644 README.md "${pkgdir}/usr/share/doc/${pkgname}/README.md"
+}
