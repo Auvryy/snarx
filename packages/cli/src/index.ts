@@ -8,6 +8,7 @@ import {
   parsePolicy,
   redactSecrets,
 } from "@snarx/core";
+import { startHttpProxy } from "./http-proxy.js";
 import { defaultSigningKeyPath, loadOrCreateSigningKey } from "./keys.js";
 import { runProxy } from "./proxy.js";
 import { executeReplay } from "./replay.js";
@@ -29,6 +30,9 @@ Usage:
       Transparently wrap a stdio MCP server, enforce security policies live,
       optionally contain it in a fail-closed Linux sandbox, redact secrets,
       and write a signed .snarx trace bundle on exit.
+
+  snarx proxy-http --upstream <url> [--port <port>] [--out <file.snarx>] [--server <name>] [--policy <policy.json>] [--audit] [--key <path>] [--ephemeral-key] [--no-sign]
+      Run a localhost (127.0.0.1) Streamable HTTP MCP firewall proxy in front of an upstream MCP URL.
 
   snarx keygen [--out <path>]
       Create or display the persistent local Ed25519 signing key.
@@ -302,6 +306,103 @@ async function main(): Promise<void> {
 
     const exitCode = await runProxy(proxyOptions);
     process.exit(exitCode);
+  }
+
+  if (command === "proxy-http") {
+    const rest = args.slice(1);
+    let upstreamUrl: string | undefined;
+    let port = 8787;
+    let outPath = `snarx-http-${Date.now()}.snarx`;
+    let serverName = "http-mcp";
+    let sign = true;
+    let audit = false;
+    let policyPath: string | undefined;
+    let keyPath: string | undefined;
+    let ephemeralKey = false;
+
+    for (let i = 0; i < rest.length; i++) {
+      const flag = rest[i];
+      if (flag === "--upstream" && rest[i + 1]) {
+        upstreamUrl = rest[i + 1];
+        i += 1;
+      } else if (flag === "--port" && rest[i + 1]) {
+        const parsedPort = Number.parseInt(rest[i + 1] ?? "", 10);
+        if (!Number.isInteger(parsedPort) || parsedPort < 0 || parsedPort > 65535) {
+          console.error(`snarx proxy-http: invalid --port "${String(rest[i + 1])}"`);
+          process.exit(2);
+        }
+        port = parsedPort;
+        i += 1;
+      } else if (flag === "--out" && rest[i + 1]) {
+        outPath = rest[i + 1] ?? outPath;
+        i += 1;
+      } else if (flag === "--server" && rest[i + 1]) {
+        serverName = rest[i + 1] ?? serverName;
+        i += 1;
+      } else if (flag === "--policy" && rest[i + 1]) {
+        policyPath = rest[i + 1];
+        i += 1;
+      } else if (flag === "--key" && rest[i + 1]) {
+        keyPath = rest[i + 1];
+        i += 1;
+      } else if (flag === "--ephemeral-key") {
+        ephemeralKey = true;
+      } else if (flag === "--no-sign") {
+        sign = false;
+      } else if (flag === "--audit") {
+        audit = true;
+      }
+    }
+
+    if (!upstreamUrl) {
+      console.error("snarx proxy-http: missing required --upstream <url>");
+      process.exit(2);
+    }
+
+    let policy: SnarxPolicy = DEFAULT_POLICY;
+    if (policyPath) {
+      const rawPolicy = await readFile(policyPath, "utf8");
+      const parsedPolicy = parsePolicy(rawPolicy);
+      if (!parsedPolicy.ok) {
+        console.error(`snarx proxy-http: invalid policy "${policyPath}" — ${parsedPolicy.error}`);
+        process.exit(2);
+      }
+      policy = parsedPolicy.policy;
+    }
+    if (audit) {
+      policy = { ...policy, mode: "audit" };
+    }
+
+    let keyPair: Awaited<ReturnType<typeof loadOrCreateSigningKey>>["keyPair"] | undefined;
+    if (sign && !ephemeralKey) {
+      const loaded = await loadOrCreateSigningKey(keyPath ?? defaultSigningKeyPath());
+      keyPair = loaded.keyPair;
+    }
+
+    const httpOptions: Parameters<typeof startHttpProxy>[0] = {
+      upstreamUrl,
+      port,
+      outPath,
+      serverName,
+      sign,
+      policy,
+    };
+    if (keyPair !== undefined) {
+      httpOptions.keyPair = keyPair;
+    }
+
+    const handle = await startHttpProxy(httpOptions);
+    process.stderr.write(
+      `[snarx] HTTP MCP firewall listening on ${handle.url} -> ${upstreamUrl}\n`,
+    );
+
+    const shutdown = async () => {
+      await handle.close();
+      process.exit(0);
+    };
+    process.on("SIGINT", () => void shutdown());
+    process.on("SIGTERM", () => void shutdown());
+    return;
   }
 
   console.error(`snarx: unknown command "${command}". Run "snarx --help" for usage.`);
