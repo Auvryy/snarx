@@ -24,7 +24,7 @@ For `v0.1.0`, `snarx` focuses on **one choke point** (the agent ↔ MCP boundary
    - Policy evaluation lives in `packages/core` as pure TypeScript over a typed declarative schema (`snarx.policy.json`).
    - The exact same evaluator powers live blocking in `snarx proxy`, offline counterfactual replay in `snarx replay`, and the browser policy editor in `apps/web`.
 2. **No QuickJS-NG WASM or Localhost HTTP Bridge in v1:**
-   - `apps/web` loads `.snarx` bundles via drag-and-drop (and preloaded fixtures) and evaluates declarative policies directly with `@snarx/core`.
+   - `apps/web` starts fresh and loads user `.snarx` bundles via drag-and-drop or file selection, evaluating declarative policies directly with `@snarx/core`.
    - This eliminates WASM worker isolation edge cases and localhost DNS-rebinding/CSRF risks while keeping the static bundle small.
 3. **Active Enforcement + Fail-Closed Sandbox First:**
    - `snarx proxy` upgrades from alert-only logging to `enforce` / `audit` modes with inspect-before-forward ordering and crash-safe NDJSON journaling.
