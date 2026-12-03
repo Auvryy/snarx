@@ -53,7 +53,7 @@ Rather than splitting effort across four loosely connected tools, `snarx` focuse
 - Add adversarial escape integration tests spawning hostile scripts inside `snarx-sandbox` that attempt to read a dummy `~/.ssh/id_rsa`, write outside the workspace, and open an outbound socket—asserting all three fail.
 
 ### Phase 3 — Thin Offline Web Inspector (`apps/web`)
-- Implement drag-and-drop `.snarx` loading and preloaded adversarial demo fixtures from `fixtures/`.
+- Implement a clean, empty-state drag-and-drop `.snarx` loader with zero preloaded demo traces.
 - Display cryptographic integrity status (SHA-256 hash chain + optional trusted public key verification), event timeline, and security findings.
 - Add a declarative policy editor powered directly by `@snarx/core` showing live *Allowed vs. Blocked* diffs.
 - Verify `< 600 KB` gzipped production bundle size in CI.
