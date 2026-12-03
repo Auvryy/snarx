@@ -116,6 +116,39 @@ fn print_remediation(probe: &EnvProbe) {
     }
 }
 
+pub fn validate_workspace_path(canonical: &Path, home: Option<&Path>) -> Result<(), String> {
+    if canonical == Path::new("/") {
+        return Err("Refusing to mount `/` as sandbox workspace".to_string());
+    }
+    for sys_root in ["/etc", "/root", "/proc", "/sys", "/dev"] {
+        let p = Path::new(sys_root);
+        if canonical == p || canonical.starts_with(p) {
+            return Err(format!(
+                "Refusing to mount system path \"{}\" as sandbox workspace",
+                canonical.display()
+            ));
+        }
+    }
+    if let Some(home_dir) = home {
+        if canonical == home_dir {
+            return Err(format!(
+                "Refusing to mount home directory \"{}\" as sandbox workspace",
+                canonical.display()
+            ));
+        }
+        for cred_dir in [".ssh", ".aws", ".gnupg", ".kube", ".docker"] {
+            let cred_path = home_dir.join(cred_dir);
+            if canonical == cred_path || canonical.starts_with(&cred_path) {
+                return Err(format!(
+                    "Refusing to mount credential directory \"{}\" as sandbox workspace",
+                    canonical.display()
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
 pub fn parse_args<I>(args: I) -> Result<ParsedAction, String>
 where
     I: IntoIterator<Item = OsString>,
@@ -181,12 +214,15 @@ where
     let canonical_workspace = if profile == SandboxProfile::Strict {
         resolved_workspace
     } else {
-        fs::canonicalize(&resolved_workspace).map_err(|e| {
+        let canonical = fs::canonicalize(&resolved_workspace).map_err(|e| {
             format!(
                 "Workspace \"{}\" is invalid or inaccessible: {e}",
                 resolved_workspace.display()
             )
-        })?
+        })?;
+        let home_dir = env::var_os("HOME").map(PathBuf::from);
+        validate_workspace_path(&canonical, home_dir.as_deref())?;
+        canonical
     };
 
     Ok(ParsedAction::Run(SandboxConfig {
@@ -401,5 +437,17 @@ mod tests {
         let args = build_bwrap_args(&cfg);
         assert!(args.contains(&OsString::from("--share-net")));
         assert!(args.contains(&OsString::from("--bind")));
+    }
+
+    #[test]
+    fn rejects_dangerous_workspace_paths() {
+        let fake_home = PathBuf::from("/tmp/snarx-fake-home");
+        assert!(validate_workspace_path(Path::new("/"), Some(&fake_home)).is_err());
+        assert!(validate_workspace_path(Path::new("/etc"), Some(&fake_home)).is_err());
+        assert!(validate_workspace_path(Path::new("/etc/ssh"), Some(&fake_home)).is_err());
+        assert!(validate_workspace_path(&fake_home, Some(&fake_home)).is_err());
+        assert!(validate_workspace_path(&fake_home.join(".ssh"), Some(&fake_home)).is_err());
+        assert!(validate_workspace_path(&fake_home.join(".aws/sso"), Some(&fake_home)).is_err());
+        assert!(validate_workspace_path(Path::new("/tmp/demo-project"), Some(&fake_home)).is_ok());
     }
 }

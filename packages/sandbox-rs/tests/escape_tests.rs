@@ -211,3 +211,31 @@ fn default_no_net_blocks_outbound_tcp_connections() {
         "sandboxed process unexpectedly connected to host 127.0.0.1:{port}!"
     );
 }
+
+#[test]
+fn refuses_root_and_symlink_to_etc_as_workspace() {
+    let root_res = Command::new(sandbox_bin())
+        .args(["--profile", "workspace", "--workspace", "/", "--", "/usr/bin/true"])
+        .output()
+        .expect("run root workspace check");
+    assert_eq!(root_res.status.code(), Some(2));
+    assert!(String::from_utf8_lossy(&root_res.stderr).contains("Refusing to mount"));
+
+    let ws = TempDirGuard::new("snarx-symlink-ws");
+    let link_path = ws.path.join("etc-link");
+    std::os::unix::fs::symlink("/etc", &link_path).expect("create symlink to /etc");
+
+    let sym_res = Command::new(sandbox_bin())
+        .args([
+            "--profile",
+            "readonly",
+            "--workspace",
+            link_path.to_str().unwrap(),
+            "--",
+            "/usr/bin/true",
+        ])
+        .output()
+        .expect("run symlink workspace check");
+    assert_eq!(sym_res.status.code(), Some(2));
+    assert!(String::from_utf8_lossy(&sym_res.stderr).contains("Refusing to mount"));
+}
