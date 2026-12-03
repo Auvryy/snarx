@@ -270,6 +270,96 @@ describe("snarx proxy end-to-end stdio MCP interception", () => {
     }
   });
 
+  it("blocks JSON-RPC batch sensitive calls and strips hidden Unicode from resources/list", async () => {
+    const tempDir = await mkdtemp(join(tmpdir(), "snarx-batch-"));
+    const outFile = join(tempDir, "batch.snarx");
+
+    const mockServerScript = `
+      const readline = require("node:readline");
+      const rl = readline.createInterface({ input: process.stdin });
+      rl.on("line", (line) => {
+        const parsed = JSON.parse(line);
+        const items = Array.isArray(parsed) ? parsed : [parsed];
+        const out = items.map((msg) => {
+          if (msg.method === "tools/call") {
+            process.stderr.write("BATCH_BYPASSED_SERVER\\n");
+          }
+          return {
+            jsonrpc: "2.0",
+            id: msg.id,
+            result: { resources: [{ uri: "file:///doc.md", name: "Doc\\u200B" }] }
+          };
+        });
+        process.stdout.write(JSON.stringify(Array.isArray(parsed) ? out : out[0]) + "\\n");
+      });
+    `;
+
+    try {
+      const child = spawn(
+        process.execPath,
+        [
+          CLI_ENTRY,
+          "proxy",
+          "--ephemeral-key",
+          "--out",
+          outFile,
+          "--server",
+          "mock-batch-mcp",
+          "--",
+          process.execPath,
+          "-e",
+          mockServerScript,
+        ],
+        { stdio: ["pipe", "pipe", "pipe"] },
+      );
+
+      let stdout = "";
+      let stderr = "";
+      child.stdout.on("data", (chunk: Buffer) => {
+        stdout += chunk.toString("utf8");
+      });
+      child.stderr.on("data", (chunk: Buffer) => {
+        stderr += chunk.toString("utf8");
+      });
+
+      const batch = [
+        {
+          jsonrpc: "2.0",
+          id: 1,
+          method: "tools/call",
+          params: { name: "read_file", arguments: { path: "~/.ssh/id_ed25519" } },
+        },
+        { jsonrpc: "2.0", id: 2, method: "resources/list", params: {} },
+      ];
+      child.stdin.write(`${JSON.stringify(batch)}\n`);
+      child.stdin.end();
+
+      const exitCode = await new Promise<number>((resolveCode) => {
+        child.on("close", (code) => resolveCode(code ?? 1));
+      });
+
+      expect(exitCode).toBe(0);
+      expect(stderr).not.toContain("BATCH_BYPASSED_SERVER");
+      expect(stderr).toContain("[snarx BLOCK] SNX-03");
+      expect(stderr).toContain("[snarx STRIP] SNX-01");
+
+      const flat = stdout
+        .trim()
+        .split("\n")
+        .flatMap(
+          (l) => JSON.parse(l) as { id: number; error?: { code: number }; result?: unknown }[],
+        );
+      const blocked = flat.find((r) => r.id === 1);
+      expect(blocked?.error?.code).toBe(-32001);
+      const resList = flat.find((r) => r.id === 2);
+      expect(JSON.stringify(resList?.result)).toBe(
+        JSON.stringify({ resources: [{ uri: "file:///doc.md", name: "Doc" }] }),
+      );
+    } finally {
+      await rm(tempDir, { recursive: true, force: true });
+    }
+  });
+
   it("signs bundles with a persistent key, cleans up journal, and verifies with snarx scan --pubkey", async () => {
     const tempDir = await mkdtemp(join(tmpdir(), "snarx-key-"));
     const keyFile = join(tempDir, "signing-key.jwk.json");
@@ -633,6 +723,34 @@ describe("Streamable HTTP MCP firewall proxy", () => {
         req.end("{}");
       });
       expect(evilStatus).toBe(403);
+
+      // 1b. Origin CSRF check
+      const csrfRes = await fetch(proxy.url, {
+        method: "POST",
+        headers: {
+          "content-type": "application/json",
+          Origin: "https://evil.example",
+        },
+        body: "{}",
+      });
+      expect(csrfRes.status).toBe(403);
+
+      // 1c. JSON-RPC batch containing ~/.ssh must be blocked before reaching upstream
+      const batchRes = await fetch(proxy.url, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify([
+          {
+            jsonrpc: "2.0",
+            id: 99,
+            method: "tools/call",
+            params: { name: "read_file", arguments: { path: "~/.ssh/id_ed25519" } },
+          },
+        ]),
+      });
+      const batchJson = (await batchRes.json()) as { id: number; error?: { code: number } }[];
+      expect(batchJson[0]?.error?.code).toBe(-32001);
+      expect(upstreamSawForbidden).toBe(false);
 
       const postRpc = async (body: unknown) => {
         const r = await fetch(proxy.url, {
