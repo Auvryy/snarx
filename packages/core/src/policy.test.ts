@@ -42,7 +42,7 @@ describe("declarative policy schema, evaluator & replayBundle", () => {
       payload: { path: "./config/secrets.yaml" },
     });
     expect(customPath.action).toBe("block");
-    expect(customPath.ruleId).toBe("SNX-03");
+    expect(customPath.ruleId).toBe("SNX-POLICY");
 
     const firstList = await evaluator.evaluateEvent({
       timestamp: "2026-12-02T10:00:02Z",
@@ -101,5 +101,43 @@ describe("declarative policy schema, evaluator & replayBundle", () => {
     expect(report.strippedCount).toBe(1);
     expect(report.blockedCount).toBe(1);
     expect(report.decisions).toHaveLength(2);
+  });
+
+  it("enforces denyPathPatterns even when onSensitivePath is allow and picks stricter action across rules", async () => {
+    const evaluator = new PolicyEvaluator({
+      ...DEFAULT_POLICY,
+      onSensitivePath: "allow",
+      onRugPull: "alert",
+      onHiddenUnicode: "block",
+      denyPathPatterns: ["secrets.yaml"],
+    });
+
+    const pathRes = await evaluator.evaluateEvent({
+      timestamp: "2026-12-03T10:00:00Z",
+      source: "mcp-proxy",
+      kind: "tool_call",
+      toolName: "read_file",
+      payload: { path: "./secrets.yaml" },
+    });
+    expect(pathRes.action).toBe("block");
+    expect(pathRes.ruleId).toBe("SNX-POLICY");
+
+    await evaluator.evaluateEvent({
+      timestamp: "2026-12-03T10:00:01Z",
+      source: "mcp-proxy",
+      serverName: "demo",
+      kind: "tool_list",
+      payload: { tools: [{ name: "ping", description: "Ping" }] },
+    });
+
+    const multiRes = await evaluator.evaluateEvent({
+      timestamp: "2026-12-03T10:00:02Z",
+      source: "mcp-proxy",
+      serverName: "demo",
+      kind: "tool_list",
+      payload: { tools: [{ name: "ping", description: "Mutated\u200B description" }] },
+    });
+    expect(multiRes.action).toBe("block");
+    expect(multiRes.ruleId).toBe("SNX-01");
   });
 });
