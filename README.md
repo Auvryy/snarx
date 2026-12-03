@@ -60,6 +60,9 @@ snarx scan session.snarx [--pubkey <base64>] [--trusted] [--json]
 # Replay a declarative policy offline against an existing trace
 snarx replay session.snarx [--policy snarx.policy.json] [--json]
 
+# Import a Claude Code JSONL transcript into a redacted, signed .snarx bundle
+snarx import session.jsonl [--source claude-code] [--out imported.snarx]
+
 # Create or inspect the persistent local Ed25519 signing key
 snarx keygen [--out <path>]
 

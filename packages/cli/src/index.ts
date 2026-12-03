@@ -9,6 +9,7 @@ import {
   redactSecrets,
 } from "@snarx/core";
 import { startHttpProxy } from "./http-proxy.js";
+import { type ImportSource, executeImport } from "./import.js";
 import { defaultSigningKeyPath, loadOrCreateSigningKey } from "./keys.js";
 import { runProxy } from "./proxy.js";
 import { executeReplay } from "./replay.js";
@@ -25,6 +26,9 @@ Usage:
 
   snarx replay <file.snarx> [--policy <policy.json>] [--json]
       Replay a declarative policy against an existing .snarx trace offline.
+
+  snarx import <transcript.jsonl> [--source claude-code] [--out <file.snarx>] [--key <path>] [--ephemeral-key] [--no-sign]
+      Import a Claude Code JSONL transcript into a redacted, signed .snarx bundle.
 
   snarx proxy [--out <file.snarx>] [--server <name>] [--policy <policy.json>] [--audit] [--sandbox] [--sandbox-profile <strict|workspace|readonly>] [--workspace <dir>] [--allow-net] [--key <path>] [--ephemeral-key] [--no-sign] -- <mcp-cmd> [args...]
       Transparently wrap a stdio MCP server, enforce security policies live,
@@ -190,6 +194,51 @@ async function main(): Promise<void> {
     }
     const replayOptions = policyPath !== undefined ? { json, policyPath } : { json };
     const result = await executeReplay(filePath, replayOptions);
+    if (result.stdout) process.stdout.write(result.stdout);
+    if (result.stderr) process.stderr.write(result.stderr);
+    process.exit(result.exitCode);
+  }
+
+  if (command === "import") {
+    const rest = args.slice(1);
+    let source: ImportSource = "claude-code";
+    let outPath: string | undefined;
+    let keyPath: string | undefined;
+    let ephemeralKey = false;
+    let sign = true;
+    let inputPath: string | undefined;
+
+    for (let i = 0; i < rest.length; i++) {
+      const arg = rest[i];
+      if (!arg) continue;
+      if (arg === "--source" && rest[i + 1]) {
+        source = (rest[i + 1] ?? source) as ImportSource;
+        i += 1;
+      } else if (arg === "--out" && rest[i + 1]) {
+        outPath = rest[i + 1];
+        i += 1;
+      } else if (arg === "--key" && rest[i + 1]) {
+        keyPath = rest[i + 1];
+        i += 1;
+      } else if (arg === "--ephemeral-key") {
+        ephemeralKey = true;
+      } else if (arg === "--no-sign") {
+        sign = false;
+      } else if (!arg.startsWith("-") && !inputPath) {
+        inputPath = arg;
+      }
+    }
+
+    if (!inputPath) {
+      console.error("snarx import: missing <transcript.jsonl> argument");
+      process.exit(2);
+    }
+
+    const importOpts: Parameters<typeof executeImport>[1] = { source, sign, ephemeralKey };
+    if (outPath !== undefined) importOpts.outPath = outPath;
+    if (keyPath !== undefined) importOpts.keyPath = keyPath;
+
+    const result = await executeImport(inputPath, importOpts);
     if (result.stdout) process.stdout.write(result.stdout);
     if (result.stderr) process.stderr.write(result.stderr);
     process.exit(result.exitCode);

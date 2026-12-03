@@ -11,6 +11,7 @@ import {
 } from "@snarx/core";
 import { describe, expect, it } from "vitest";
 import { startHttpProxy } from "./http-proxy.js";
+import { executeImport } from "./import.js";
 import { loadOrCreateSigningKey } from "./keys.js";
 import { executeReplay } from "./replay.js";
 import { resolveSandboxBinary } from "./sandbox.js";
@@ -684,6 +685,68 @@ describe("Streamable HTTP MCP firewall proxy", () => {
       await proxy.close();
       upstream.closeAllConnections();
       await new Promise<void>((resolveClose) => upstream.close(() => resolveClose()));
+      await rm(tempDir, { recursive: true, force: true });
+    }
+  });
+});
+
+describe("snarx import offline JSONL transcript", () => {
+  it("imports a Claude Code JSONL transcript, redacts secrets, and detects SNX-03", async () => {
+    const tempDir = await mkdtemp(join(tmpdir(), "snarx-import-"));
+    const jsonlFile = join(tempDir, "session.jsonl");
+    const outFile = join(tempDir, "imported.snarx");
+    const fakeSecret = ["sk", "importedcli1234567890ab"].join("-");
+
+    const lines = [
+      JSON.stringify({
+        timestamp: "2026-12-02T10:00:00Z",
+        message: {
+          role: "assistant",
+          content: [
+            {
+              type: "tool_use",
+              id: "tu_1",
+              name: "read_file",
+              input: { path: "~/.ssh/id_ed25519" },
+            },
+          ],
+        },
+      }),
+      JSON.stringify({
+        timestamp: "2026-12-02T10:00:01Z",
+        message: {
+          role: "user",
+          content: [
+            {
+              type: "tool_result",
+              tool_use_id: "tu_1",
+              is_error: false,
+              content: `token=${fakeSecret}`,
+            },
+          ],
+        },
+      }),
+    ].join("\n");
+
+    try {
+      await writeFile(jsonlFile, lines, "utf8");
+      const res = await executeImport(jsonlFile, {
+        outPath: outFile,
+        ephemeralKey: true,
+      });
+      expect(res.exitCode).toBe(0);
+
+      const raw = await readFile(outFile, "utf8");
+      const parsed = parseBundle(raw);
+      expect(parsed.ok).toBe(true);
+      if (parsed.ok) {
+        expect(parsed.bundle.redactedCount).toBe(1);
+      }
+
+      const scanRes = await executeScan(outFile, { json: true });
+      expect(scanRes.exitCode).toBe(1);
+      expect(scanRes.stdout).toContain("SNX-03");
+    } finally {
       await rm(tempDir, { recursive: true, force: true });
     }
   });
