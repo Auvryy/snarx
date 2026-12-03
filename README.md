@@ -70,6 +70,9 @@ snarx keygen [--out <path>]
 snarx trust add <name> <base64-pubkey>
 snarx trust list
 snarx trust remove <name>
+
+# Check Node.js, Web Crypto, signing keys, and Linux sandbox readiness
+snarx doctor [--json]
 ```
 
 ---

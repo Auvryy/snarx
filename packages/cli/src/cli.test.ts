@@ -10,6 +10,7 @@ import {
   verifyBundle,
 } from "@snarx/core";
 import { describe, expect, it } from "vitest";
+import { executeDoctor } from "./doctor.js";
 import { startHttpProxy } from "./http-proxy.js";
 import { executeImport } from "./import.js";
 import { loadOrCreateSigningKey } from "./keys.js";
@@ -867,5 +868,20 @@ describe("snarx import offline JSONL transcript", () => {
     } finally {
       await rm(tempDir, { recursive: true, force: true });
     }
+  });
+});
+
+describe("snarx doctor diagnostics", () => {
+  it("reports Node.js, WebCrypto Ed25519, trust store, and sandbox probe status", async () => {
+    const res = await executeDoctor({ json: true });
+    expect(res.exitCode).toBe(0);
+    const report = JSON.parse(res.stdout) as {
+      node: { ok: boolean };
+      webCryptoEd25519: { ok: boolean };
+      sandbox: { ready: boolean };
+    };
+    expect(report.node.ok).toBe(true);
+    expect(report.webCryptoEd25519.ok).toBe(true);
+    expect(typeof report.sandbox.ready).toBe("boolean");
   });
 });

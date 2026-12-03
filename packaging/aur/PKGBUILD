@@ -29,16 +29,16 @@ package() {
   install -Dm755 "packages/sandbox-rs/target/release/snarx-sandbox" \
     "${pkgdir}/usr/bin/snarx-sandbox"
 
-  install -d "${pkgdir}/usr/lib/${pkgname}"
-  cp -a packages/core/dist "${pkgdir}/usr/lib/${pkgname}/core-dist"
-  cp -a packages/cli/dist "${pkgdir}/usr/lib/${pkgname}/cli-dist"
-  install -Dm644 packages/core/package.json "${pkgdir}/usr/lib/${pkgname}/core-package.json"
-  install -Dm644 packages/cli/package.json "${pkgdir}/usr/lib/${pkgname}/cli-package.json"
+  install -d "${pkgdir}/usr/lib/${pkgname}/node_modules/@snarx/core"
+  cp -a packages/cli/dist "${pkgdir}/usr/lib/${pkgname}/dist"
+  install -Dm644 packages/cli/package.json "${pkgdir}/usr/lib/${pkgname}/package.json"
+  cp -a packages/core/dist "${pkgdir}/usr/lib/${pkgname}/node_modules/@snarx/core/dist"
+  install -Dm644 packages/core/package.json "${pkgdir}/usr/lib/${pkgname}/node_modules/@snarx/core/package.json"
 
   install -d "${pkgdir}/usr/bin"
   cat <<'EOF' > "${pkgdir}/usr/bin/snarx"
 #!/usr/bin/env sh
-exec node /usr/lib/snarx/cli-dist/index.js "$@"
+exec node /usr/lib/snarx/dist/index.js "$@"
 EOF
   chmod 755 "${pkgdir}/usr/bin/snarx"
 
