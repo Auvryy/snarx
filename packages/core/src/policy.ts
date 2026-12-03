@@ -10,6 +10,25 @@ export type HiddenUnicodeAction = "block" | "strip" | "alert" | "allow";
 export type SensitivePathAction = "block" | "alert" | "allow";
 export type PolicyAction = "allow" | "alert" | "strip" | "block";
 
+const ACTION_RANK: Record<PolicyAction, number> = {
+  allow: 0,
+  alert: 1,
+  strip: 2,
+  block: 3,
+};
+
+function pickStricter(current: PolicyDecision, candidate: PolicyDecision): PolicyDecision {
+  const currRank = ACTION_RANK[current.action];
+  const nextRank = ACTION_RANK[candidate.action];
+  if (nextRank > currRank) {
+    return candidate;
+  }
+  if (nextRank === currRank && candidate.wouldBlock && !current.wouldBlock) {
+    return candidate;
+  }
+  return current;
+}
+
 export interface SnarxPolicy {
   policyVersion: typeof SNARX_POLICY_VERSION;
   mode: PolicyMode;
@@ -168,32 +187,52 @@ export class PolicyEvaluator {
   }
 
   async evaluateEvent(event: SnarxEventInput): Promise<PolicyDecision> {
+    let best: PolicyDecision = { action: "allow", wouldBlock: false };
+
     if (event.kind === "tool_call" && event.toolName && this.deniedTools.has(event.toolName)) {
-      return this.resolveAction(
-        "block",
-        "SNX-POLICY",
-        `Tool "${event.toolName}" is explicitly denied by policy.`,
-        { toolName: event.toolName },
+      best = pickStricter(
+        best,
+        this.resolveAction(
+          "block",
+          "SNX-POLICY",
+          `Tool "${event.toolName}" is explicitly denied by policy.`,
+          { toolName: event.toolName },
+        ),
       );
     }
 
     const serialized = JSON.stringify(event.payload);
 
-    if (event.kind === "tool_call" && this.policy.onSensitivePath !== "allow") {
-      const matchedPaths = findSensitivePaths(serialized);
-      const lowerPayload = serialized.toLowerCase();
-      for (const sub of this.denyPathSubstrings) {
-        if (lowerPayload.includes(sub) && !matchedPaths.includes(sub)) {
-          matchedPaths.push(sub);
+    if (event.kind === "tool_call") {
+      if (this.policy.onSensitivePath !== "allow") {
+        const matchedPaths = findSensitivePaths(serialized);
+        if (matchedPaths.length > 0) {
+          best = pickStricter(
+            best,
+            this.resolveAction(
+              this.policy.onSensitivePath,
+              "SNX-03",
+              `Tool call "${event.toolName ?? "unknown"}" targeted a restricted path (${matchedPaths.join(", ")}).`,
+              { matchedPaths },
+            ),
+          );
         }
       }
-      if (matchedPaths.length > 0) {
-        return this.resolveAction(
-          this.policy.onSensitivePath,
-          "SNX-03",
-          `Tool call "${event.toolName ?? "unknown"}" targeted a restricted path (${matchedPaths.join(", ")}).`,
-          { matchedPaths },
-        );
+
+      if (this.denyPathSubstrings.length > 0) {
+        const lowerPayload = serialized.toLowerCase();
+        const customMatched = this.denyPathSubstrings.filter((sub) => lowerPayload.includes(sub));
+        if (customMatched.length > 0) {
+          best = pickStricter(
+            best,
+            this.resolveAction(
+              "block",
+              "SNX-POLICY",
+              `Tool call "${event.toolName ?? "unknown"}" matched denied path pattern (${customMatched.join(", ")}).`,
+              { matchedPaths: customMatched },
+            ),
+          );
+        }
       }
     }
 
@@ -215,11 +254,14 @@ export class PolicyEvaluator {
       }
 
       if (mutatedTools.length > 0 && this.policy.onRugPull !== "allow") {
-        return this.resolveAction(
-          this.policy.onRugPull,
-          "SNX-02",
-          `Tool schema/description mutated mid-session on server "${server}": ${mutatedTools.join(", ")}.`,
-          { server, mutatedTools },
+        best = pickStricter(
+          best,
+          this.resolveAction(
+            this.policy.onRugPull,
+            "SNX-02",
+            `Tool schema/description mutated mid-session on server "${server}": ${mutatedTools.join(", ")}.`,
+            { server, mutatedTools },
+          ),
         );
       }
     }
@@ -227,11 +269,14 @@ export class PolicyEvaluator {
     if (this.policy.onHiddenUnicode !== "allow") {
       const hidden = findInvisibleUnicode(serialized);
       if (hidden.count > 0) {
-        return this.resolveAction(
-          this.policy.onHiddenUnicode,
-          "SNX-01",
-          `Detected ${hidden.count} invisible Unicode character(s) (${hidden.codePoints.join(", ")}).`,
-          { count: hidden.count, codePoints: hidden.codePoints },
+        best = pickStricter(
+          best,
+          this.resolveAction(
+            this.policy.onHiddenUnicode,
+            "SNX-01",
+            `Detected ${hidden.count} invisible Unicode character(s) (${hidden.codePoints.join(", ")}).`,
+            { count: hidden.count, codePoints: hidden.codePoints },
+          ),
         );
       }
     }
@@ -245,11 +290,14 @@ export class PolicyEvaluator {
         this.streakCount = 1;
       }
       if (this.streakCount >= this.policy.maxConsecutiveErrors) {
-        return this.resolveAction(
-          "alert",
-          "SNX-04",
-          `Tool "${event.toolName ?? "unknown"}" failed identically ${this.streakCount} consecutive times.`,
-          { toolName: event.toolName ?? "unknown", repeatCount: this.streakCount },
+        best = pickStricter(
+          best,
+          this.resolveAction(
+            "alert",
+            "SNX-04",
+            `Tool "${event.toolName ?? "unknown"}" failed identically ${this.streakCount} consecutive times.`,
+            { toolName: event.toolName ?? "unknown", repeatCount: this.streakCount },
+          ),
         );
       }
     } else if (event.kind === "tool_result") {
@@ -257,7 +305,7 @@ export class PolicyEvaluator {
       this.streakCount = 0;
     }
 
-    return { action: "allow", wouldBlock: false };
+    return best;
   }
 }
 

@@ -8,6 +8,7 @@ import {
   parsePolicy,
   redactSecrets,
 } from "@snarx/core";
+import { executeDoctor } from "./doctor.js";
 import { startHttpProxy } from "./http-proxy.js";
 import { type ImportSource, executeImport } from "./import.js";
 import { defaultSigningKeyPath, loadOrCreateSigningKey } from "./keys.js";
@@ -44,6 +45,9 @@ Usage:
   snarx trust <add|list|remove> [args...] [--trust-store <path>]
       Manage trusted Ed25519 public keys for snarx scan --trusted.
 
+  snarx doctor [--json]
+      Check Node.js, Web Crypto Ed25519, signing keys, trust store, and Linux sandbox readiness.
+
   snarx redact-check <text>
       Verify secret redaction locally.
 
@@ -70,6 +74,14 @@ async function main(): Promise<void> {
     const result = redactSecrets(input);
     console.log(JSON.stringify(result, null, 2));
     process.exit(0);
+  }
+
+  if (command === "doctor") {
+    const json = args.slice(1).includes("--json");
+    const result = await executeDoctor({ json });
+    if (result.stdout) process.stdout.write(result.stdout);
+    if (result.stderr) process.stderr.write(result.stderr);
+    process.exit(result.exitCode);
   }
 
   if (command === "keygen") {

@@ -34,8 +34,8 @@ function isRecord(value: unknown): value is Record<string, unknown> {
   return value !== null && typeof value === "object" && !Array.isArray(value);
 }
 
-function writeJsonRpcError(id: unknown, ruleId: string, reason: string): void {
-  const frame = {
+function makeJsonRpcError(id: unknown, ruleId: string, reason: string): Record<string, unknown> {
+  return {
     jsonrpc: "2.0",
     id,
     error: {
@@ -43,13 +43,12 @@ function writeJsonRpcError(id: unknown, ruleId: string, reason: string): void {
       message: `[snarx] Blocked by policy (${ruleId}): ${reason}`,
     },
   };
-  process.stdout.write(`${JSON.stringify(frame)}\n`);
 }
 
 /**
  * Transparently wraps a stdio MCP server with inspect-before-forward policy enforcement,
- * JSON-decoded hidden Unicode stripping/blocking, live rug-pull & sensitive-path blocking,
- * and sealing of a redacted, hash-chained .snarx bundle on exit.
+ * JSON-RPC batch inspection, JSON-decoded hidden Unicode stripping/blocking, live rug-pull
+ * and sensitive-path blocking, and sealing of a redacted, hash-chained .snarx bundle on exit.
  */
 export async function runProxy(options: ProxyOptions): Promise<number> {
   let spawnCmd = options.command;
@@ -116,36 +115,16 @@ export async function runProxy(options: ProxyOptions): Promise<number> {
     pushEvent(hookEvent);
   };
 
-  const handleClientLine = async (line: string) => {
-    const trimmed = line.trim();
-    if (!trimmed) {
-      if (child.stdin && !child.stdin.destroyed) {
-        child.stdin.write(`${line}\n`);
-      }
-      return;
+  const inspectClientFrame = async (
+    item: unknown,
+  ): Promise<{ forward: unknown | null; error?: Record<string, unknown> }> => {
+    if (!isRecord(item) || typeof item.method !== "string") {
+      return { forward: item };
     }
 
-    let msg: unknown;
-    try {
-      msg = JSON.parse(trimmed);
-    } catch {
-      // Non-JSON framing is forwarded untouched without breaking the MCP pipe.
-      if (child.stdin && !child.stdin.destroyed) {
-        child.stdin.write(`${line}\n`);
-      }
-      return;
-    }
-
-    if (!isRecord(msg) || typeof msg.method !== "string") {
-      if (child.stdin && !child.stdin.destroyed) {
-        child.stdin.write(`${line}\n`);
-      }
-      return;
-    }
-
-    const method = msg.method;
-    const idKey = msg.id !== undefined ? String(msg.id) : undefined;
-    const params = isRecord(msg.params) ? msg.params : {};
+    const method = item.method;
+    const idKey = item.id !== undefined ? String(item.id) : undefined;
+    const params = isRecord(item.params) ? item.params : {};
 
     let event: SnarxEventInput | null = null;
     let toolName: string | undefined;
@@ -170,11 +149,15 @@ export async function runProxy(options: ProxyOptions): Promise<number> {
         toolName,
         payload: params,
       };
-    } else if (method === "tools/list") {
+    } else if (
+      method === "tools/list" ||
+      method === "resources/list" ||
+      method === "prompts/list"
+    ) {
       if (idKey) pending.set(idKey, { method });
     }
 
-    let forwardLine = line;
+    let forwardItem: Record<string, unknown> = item;
 
     if (event) {
       pushEvent(event);
@@ -185,17 +168,16 @@ export async function runProxy(options: ProxyOptions): Promise<number> {
         const reason = decision.reason ?? "Blocked by policy";
         process.stderr.write(`[snarx BLOCK] ${ruleId}: ${reason}\n`);
         recordHookDecision(decision, "client_to_server", toolName);
-        if (msg.id !== undefined) {
-          writeJsonRpcError(msg.id, ruleId, reason);
+        if (item.id !== undefined) {
+          return { forward: null, error: makeJsonRpcError(item.id, ruleId, reason) };
         }
-        return;
+        return { forward: null };
       }
 
       if (decision.action === "strip") {
-        const stripped = stripInvisibleUnicodeUnknown(msg.params);
+        const stripped = stripInvisibleUnicodeUnknown(item.params);
         if (stripped.removedCount > 0) {
-          msg.params = stripped.value;
-          forwardLine = JSON.stringify(msg);
+          forwardItem = { ...item, params: stripped.value };
           process.stderr.write(
             `[snarx STRIP] ${decision.ruleId ?? "SNX-01"}: stripped ${stripped.removedCount} invisible Unicode character(s) from client request.\n`,
           );
@@ -220,15 +202,15 @@ export async function runProxy(options: ProxyOptions): Promise<number> {
       pending.set(idKey, pendingReq);
     }
 
-    if (child.stdin && !child.stdin.destroyed) {
-      child.stdin.write(`${forwardLine}\n`);
-    }
+    return { forward: forwardItem };
   };
 
-  const handleServerLine = async (line: string) => {
+  const handleClientLine = async (line: string) => {
     const trimmed = line.trim();
     if (!trimmed) {
-      process.stdout.write(`${line}\n`);
+      if (child.stdin && !child.stdin.destroyed) {
+        child.stdin.write(`${line}\n`);
+      }
       return;
     }
 
@@ -236,25 +218,61 @@ export async function runProxy(options: ProxyOptions): Promise<number> {
     try {
       msg = JSON.parse(trimmed);
     } catch {
-      process.stdout.write(`${line}\n`);
+      if (child.stdin && !child.stdin.destroyed) {
+        child.stdin.write(`${line}\n`);
+      }
       return;
     }
 
-    if (!isRecord(msg)) {
-      process.stdout.write(`${line}\n`);
+    if (Array.isArray(msg)) {
+      const forwarded: unknown[] = [];
+      const errors: Record<string, unknown>[] = [];
+      for (const entry of msg) {
+        const res = await inspectClientFrame(entry);
+        if (res.forward !== null) {
+          forwarded.push(res.forward);
+        }
+        if (res.error !== undefined) {
+          errors.push(res.error);
+        }
+      }
+      if (errors.length > 0) {
+        process.stdout.write(`${JSON.stringify(errors)}\n`);
+      }
+      if (forwarded.length > 0 && child.stdin && !child.stdin.destroyed) {
+        child.stdin.write(`${JSON.stringify(forwarded)}\n`);
+      }
       return;
+    }
+
+    const res = await inspectClientFrame(msg);
+    if (res.error !== undefined) {
+      process.stdout.write(`${JSON.stringify(res.error)}\n`);
+      return;
+    }
+    if (res.forward !== null && child.stdin && !child.stdin.destroyed) {
+      const out = res.forward === msg ? line : JSON.stringify(res.forward);
+      child.stdin.write(`${out}\n`);
+    }
+  };
+
+  const inspectServerFrame = async (
+    item: unknown,
+  ): Promise<{ out: unknown | null; modified: boolean }> => {
+    if (!isRecord(item)) {
+      return { out: item, modified: false };
     }
 
     // Handle server-initiated notifications (e.g., notifications/tools/list_changed)
-    if (msg.id === undefined && typeof msg.method === "string") {
-      if (msg.method === "notifications/tools/list_changed") {
-        const params = isRecord(msg.params) ? msg.params : {};
+    if (item.id === undefined && typeof item.method === "string") {
+      if (item.method === "notifications/tools/list_changed") {
+        const params = isRecord(item.params) ? item.params : {};
         const notifEvent: SnarxEventInput = {
           timestamp: new Date().toISOString(),
           source: "mcp-proxy",
           serverName: options.serverName,
           kind: "message",
-          payload: { method: msg.method, ...params },
+          payload: { method: item.method, ...params },
         };
         pushEvent(notifEvent);
         const decision = await evaluator.evaluateEvent(notifEvent);
@@ -263,46 +281,41 @@ export async function runProxy(options: ProxyOptions): Promise<number> {
             `[snarx BLOCK] ${decision.ruleId ?? "SNX-01"}: ${decision.reason ?? "Blocked notification"}\n`,
           );
           recordHookDecision(decision, "server_to_client");
-          return;
+          return { out: null, modified: true };
         }
-        if (decision.action === "strip" && msg.params !== undefined) {
-          const stripped = stripInvisibleUnicodeUnknown(msg.params);
+        if (decision.action === "strip" && item.params !== undefined) {
+          const stripped = stripInvisibleUnicodeUnknown(item.params);
           if (stripped.removedCount > 0) {
-            msg.params = stripped.value;
             process.stderr.write(
               `[snarx STRIP] SNX-01: stripped ${stripped.removedCount} invisible Unicode character(s) from notification.\n`,
             );
             recordHookDecision(decision, "server_to_client");
-            process.stdout.write(`${JSON.stringify(msg)}\n`);
-            return;
+            return { out: { ...item, params: stripped.value }, modified: true };
           }
         }
         process.stderr.write(
           `[snarx ALERT] Server "${options.serverName}" emitted notifications/tools/list_changed.\n`,
         );
       }
-      process.stdout.write(`${line}\n`);
-      return;
+      return { out: item, modified: false };
     }
 
-    if (msg.id === undefined) {
-      process.stdout.write(`${line}\n`);
-      return;
+    if (item.id === undefined) {
+      return { out: item, modified: false };
     }
 
-    const req = pending.get(String(msg.id));
+    const req = pending.get(String(item.id));
     if (!req) {
-      process.stdout.write(`${line}\n`);
-      return;
+      return { out: item, modified: false };
     }
-    pending.delete(String(msg.id));
+    pending.delete(String(item.id));
 
-    const isError = isRecord(msg.error);
+    const isError = isRecord(item.error);
     const payload = isError
-      ? (msg.error as Record<string, unknown>)
-      : isRecord(msg.result)
-        ? msg.result
-        : { value: msg.result };
+      ? (item.error as Record<string, unknown>)
+      : isRecord(item.result)
+        ? item.result
+        : { value: item.result };
 
     let event: SnarxEventInput | null = null;
     if (req.method === "tools/list" && !isError && Array.isArray(payload.tools)) {
@@ -311,6 +324,15 @@ export async function runProxy(options: ProxyOptions): Promise<number> {
         source: "mcp-proxy",
         serverName: options.serverName,
         kind: "tool_list",
+        payload,
+      };
+    } else if (req.method === "resources/list" || req.method === "prompts/list") {
+      event = {
+        timestamp: new Date().toISOString(),
+        source: "mcp-proxy",
+        serverName: options.serverName,
+        kind: "message",
+        toolName: req.method,
         payload,
       };
     } else if (
@@ -333,8 +355,7 @@ export async function runProxy(options: ProxyOptions): Promise<number> {
     }
 
     if (!event) {
-      process.stdout.write(`${line}\n`);
-      return;
+      return { out: item, modified: false };
     }
 
     pushEvent(event);
@@ -345,25 +366,21 @@ export async function runProxy(options: ProxyOptions): Promise<number> {
       const reason = decision.reason ?? "Blocked by policy";
       process.stderr.write(`[snarx BLOCK] ${ruleId}: ${reason}\n`);
       recordHookDecision(decision, "server_to_client", req.toolName);
-      writeJsonRpcError(msg.id, ruleId, reason);
-      return;
+      return { out: makeJsonRpcError(item.id, ruleId, reason), modified: true };
     }
 
     if (decision.action === "strip") {
-      const target = isError ? msg.error : msg.result;
+      const target = isError ? item.error : item.result;
       const stripped = stripInvisibleUnicodeUnknown(target);
       if (stripped.removedCount > 0) {
-        if (isError) {
-          msg.error = stripped.value;
-        } else {
-          msg.result = stripped.value;
-        }
+        const nextItem = isError
+          ? { ...item, error: stripped.value }
+          : { ...item, result: stripped.value };
         process.stderr.write(
           `[snarx STRIP] ${decision.ruleId ?? "SNX-01"}: stripped ${stripped.removedCount} invisible Unicode character(s) from "${options.serverName}" response.\n`,
         );
         recordHookDecision(decision, "server_to_client", req.toolName);
-        process.stdout.write(`${JSON.stringify(msg)}\n`);
-        return;
+        return { out: nextItem, modified: true };
       }
     } else if (decision.action === "alert") {
       process.stderr.write(
@@ -372,7 +389,44 @@ export async function runProxy(options: ProxyOptions): Promise<number> {
       recordHookDecision(decision, "server_to_client", req.toolName);
     }
 
-    process.stdout.write(`${line}\n`);
+    return { out: item, modified: false };
+  };
+
+  const handleServerLine = async (line: string) => {
+    const trimmed = line.trim();
+    if (!trimmed) {
+      process.stdout.write(`${line}\n`);
+      return;
+    }
+
+    let msg: unknown;
+    try {
+      msg = JSON.parse(trimmed);
+    } catch {
+      process.stdout.write(`${line}\n`);
+      return;
+    }
+
+    if (Array.isArray(msg)) {
+      const outBatch: unknown[] = [];
+      for (const entry of msg) {
+        const res = await inspectServerFrame(entry);
+        if (res.out !== null) {
+          outBatch.push(res.out);
+        }
+      }
+      if (outBatch.length > 0) {
+        process.stdout.write(`${JSON.stringify(outBatch)}\n`);
+      }
+      return;
+    }
+
+    const res = await inspectServerFrame(msg);
+    if (res.out === null) {
+      return;
+    }
+    const text = res.modified ? JSON.stringify(res.out) : line;
+    process.stdout.write(`${text}\n`);
   };
 
   let clientQueue = Promise.resolve();
